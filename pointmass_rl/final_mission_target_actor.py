@@ -305,10 +305,15 @@ class TargetAllocationActorCritic(RelationalCriticBase):
     algorithm = 'target_coma'
     display_name = 'Target Allocation'
 
-    def __init__(self, n_targets, n_agents, hidden=64, actor_time_embedding=True):
+    def __init__(self, n_targets, n_agents, hidden=64, actor_time_embedding=True,
+                 actor_absolute_positions=False):
         super().__init__(n_targets, n_agents, hidden)
         from .attention_actor import AttentionActorBody
-        self.actor_body = AttentionActorBody(hidden, time_embedding=actor_time_embedding)
+        self.actor_absolute_positions = actor_absolute_positions
+        self.relative_actor_coordinates = not actor_absolute_positions
+        self.actor_body = AttentionActorBody(hidden,
+            time_embedding=False if actor_absolute_positions else actor_time_embedding,
+            query_width=14 if actor_absolute_positions else 13)
 
     def actor_logits(self, obs, *, n_agents=None, n_targets=None):
         features = self.actor_features(obs, n_agents=n_agents, n_targets=n_targets)
@@ -338,6 +343,18 @@ class TargetAllocationActorCritic(RelationalCriticBase):
         previous = torch.where(intent_mask, previous, torch.zeros_like(previous))
         own_probability = (probability * identity.unsqueeze(-2)).sum(-1, keepdim=True)
         own_previous = (previous * identity.unsqueeze(-2)).sum(-1, keepdim=True)
+        if self.actor_absolute_positions:
+            # Match exploration's position, velocity, busy, choice, probability order.
+            physical = torch.cat((drones[..., :2], velocity, drones[..., 3:4]), -1)
+            own = (physical * identity.unsqueeze(-1)).sum(-2)
+            own = own.unsqueeze(-2).expand(*obs.shape[:-1], t, 5)
+            time = obs[..., :1].unsqueeze(-2).expand(*obs.shape[:-1], t, 1)
+            query = torch.cat((targets, time, own, own_previous, own_probability), -1)
+            peers = physical.unsqueeze(-3).expand(*obs.shape[:-1], t, n, 5)
+            peers = torch.cat((peers, previous.unsqueeze(-1), probability.unsqueeze(-1)), -1)
+            mask = intent_mask & (identity < .5).unsqueeze(-2)
+            return self.actor_body(query, peers, mask)
+
         idle = drones[..., 2:3] * (1 - drones[..., 3:4])
         own = (torch.cat((drones[..., 2:3], idle, velocity), -1) * identity.unsqueeze(-1)).sum(-2)
         time = obs[..., :1].unsqueeze(-2).expand(*obs.shape[:-1], t, 1)

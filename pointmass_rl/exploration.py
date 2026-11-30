@@ -379,3 +379,9 @@ class ExplorationPPOActorCritic(ExplorationActorCritic):
     def state_value(self, obs):
         # Previous intentions are observed state; the newly sampled action is not.
         return self.q_head(self.q_body(obs, None)).squeeze(-1)
+
+
+class ExplorationCOMAActorCritic(ExplorationPPOActorCritic):
+    """Exploration actor with joint-action Q used by the COMA trainer."""
+    architecture = 'polygon_exploration_coma'
+    absolute_architecture = 'polygon_exploration_coma_absolute'

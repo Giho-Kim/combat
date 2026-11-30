@@ -64,8 +64,49 @@ class AttentionActorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Actor time architecture differs'):
                 load_checkpoint(path, TargetAllocationActorCritic(4, 3))
 
+    def test_exploration_aligned_inputs_and_checkpoint(self):
+        model = TargetAllocationActorCritic(4, 3, actor_absolute_positions=True)
+        fields = example(3, 4)
+        mission, drones, targets, probability, identity, previous, velocity = fields
+        captured = []
+        handle = model.actor_body.register_forward_pre_hook(
+            lambda module, args: captured.append(tuple(x.detach().clone() for x in args)))
+        logits = model.actor_logits(pack(fields))
+        handle.remove()
+        query, peers, mask = captured[0]
+        physical = torch.cat((drones[..., :2], velocity, drones[..., 3:4]), -1)
+        own = physical[:, 0, None].expand(-1, 4, -1)
+        expected_query = torch.cat((targets, mission[:, :1, None].transpose(1, 2).expand(-1, 4, -1),
+                                    own, previous[..., 0:1], probability[..., 0:1]), -1)
+        expected_peers = torch.cat((physical[:, None].expand(-1, 4, -1, -1),
+                                    previous.unsqueeze(-1), probability.unsqueeze(-1)), -1)
+        self.assertEqual(query.shape, (2, 4, 14))
+        self.assertEqual(peers.shape, (2, 4, 3, 7))
+        torch.testing.assert_close(query, expected_query)
+        torch.testing.assert_close(peers, expected_peers)
+        self.assertFalse(mask[..., 0].any())
+        self.assertFalse(model.actor_body.time_embedding)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'absolute.pt'
+            save_checkpoint(path, model, {})
+            restored = model_from_checkpoint(path, Config(n_agents=3, min_agents=3,
+                                                         n_targets=4, min_targets=4))
+            self.assertTrue(restored.actor_absolute_positions)
+            self.assertFalse(restored.relative_actor_coordinates)
+            torch.testing.assert_close(restored.actor_logits(pack(fields)), logits)
+
+    def test_absolute_observation_coordinates(self):
+        config = Config(n_agents=3, min_agents=3, n_targets=4, min_targets=4)
+        world = World(config)
+        world.reset(7)
+        model = TargetAllocationActorCritic(4, 3, actor_absolute_positions=True)
+        obs = torch.as_tensor(model.observation(world))
+        drones = obs[:, 3:18].reshape(3, 3, 5)
+        expected = torch.as_tensor(world.pos/config.size, dtype=obs.dtype)
+        torch.testing.assert_close(drones[..., :2], expected[None].expand(3, -1, -1))
+
     def test_whole_checkpoint_resizes(self):
-        model = TargetAllocationActorCritic(5, 5)
+        model = TargetAllocationActorCritic(5, 5, actor_absolute_positions=True)
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'actor.pt'
             save_checkpoint(path, model, {})
@@ -88,7 +129,7 @@ class AttentionActorTests(unittest.TestCase):
                 torch.testing.assert_close(info['probs'].sum(-1), torch.ones(n))
 
     def test_permutations(self):
-        model = TargetAllocationActorCritic(4, 3)
+        model = TargetAllocationActorCritic(4, 3, actor_absolute_positions=True)
         fields = example(3, 4)
         m, d, t, p, identity, prev, v = fields
         dp, tp = torch.tensor([2, 0, 1]), torch.tensor([3, 1, 0, 2])
@@ -98,7 +139,7 @@ class AttentionActorTests(unittest.TestCase):
                                    model.actor_logits(pack(fields))[:, tp])
 
     def test_padding_and_ignored_fields(self):
-        model = TargetAllocationActorCritic(3, 2)
+        model = TargetAllocationActorCritic(3, 2, actor_absolute_positions=True)
         fields = example(2, 3)
         expected = model.actor_logits(pack(fields))
         m, d, t, p, identity, prev, v = fields
@@ -116,7 +157,7 @@ class AttentionActorTests(unittest.TestCase):
         torch.testing.assert_close(model.actor_logits(pack(padded), n_agents=4, n_targets=5)[:, :3], expected)
 
     def test_gradients_and_prior_intent(self):
-        model = TargetAllocationActorCritic(3, 2)
+        model = TargetAllocationActorCritic(3, 2, actor_absolute_positions=True)
         fields = example(2, 3)
         before = model.actor_logits(pack(fields))
         fields[3][:, 0, 1] += 10
@@ -149,6 +190,9 @@ class AttentionActorTests(unittest.TestCase):
         model, _, _, _ = train_target_allocation(config, 24, n_envs=2, rollout_steps=4, epochs=1,
                                     critic_epochs=1, eval_interval=0, algorithm='target_coma')
         self.assertEqual(model.architecture, 'target_allocation')
+        self.assertTrue(model.actor_absolute_positions)
+        self.assertEqual(model.actor_body.query_encoder[0].in_features, 14)
+        self.assertEqual(model.training_settings['actor_coordinates'], 'absolute')
         self.assertFalse(model.training_settings['commit_target'])
         self.assertTrue(all(torch.isfinite(p).all() for p in model.parameters()))
 

@@ -74,8 +74,10 @@ class TemporalGraphQBody(GraphQBody):
 
 class TemporalActorCritic(TargetAllocationActorCritic):
     architecture='target_allocation_temporal'
-    def __init__(self,n_targets,n_agents,hidden=64,horizon=100,gamma=1.,actor_time_embedding=True):
-        super().__init__(n_targets,n_agents,hidden,actor_time_embedding)
+    def __init__(self,n_targets,n_agents,hidden=64,horizon=100,gamma=1.,actor_time_embedding=True,
+                 actor_absolute_positions=False):
+        super().__init__(n_targets,n_agents,hidden,actor_time_embedding,
+                         actor_absolute_positions=actor_absolute_positions)
         self.q_body=TemporalGraphQBody(hidden,horizon,gamma)
         self.target_q_body=deepcopy(self.q_body).requires_grad_(False)
         self.q_head=nn.Identity();self.target_q_head=nn.Identity()

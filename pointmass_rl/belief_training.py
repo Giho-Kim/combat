@@ -32,9 +32,11 @@ def make_world(config):
     return BeliefWorld(config)
 
 
-def make_model(config, hidden=64):
+def make_model(config, hidden=64, *, exploration_absolute=True):
     if config.belief_exploration_only:
-        from .exploration import ExplorationActorCritic
+        from .exploration import ExplorationActorCritic, ExplorationCOMAActorCritic
+        if exploration_absolute:
+            return ExplorationCOMAActorCritic(hidden, absolute_positions=True)
         return ExplorationActorCritic(hidden)
     return BeliefActorCritic(hidden, features=GAUSSIAN_FEATURES
                             if config.belief_representation == 'gaussian_uniform' else 14)
@@ -89,7 +91,7 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
 def load_belief_checkpoint(path, config=None):
     payload=torch.load(path,map_location='cpu',weights_only=False)
     if payload.get('architecture') not in (BeliefActorCritic.architecture, 'belief_target_coma_gaussian_uniform_v2',
-                                           'polygon_exploration_target_allocation',
+                                           'polygon_exploration_target_allocation', 'polygon_exploration_coma_absolute',
                                            'polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
         raise ValueError('Belief mode requires a belief checkpoint; Target Allocation uses --mode known')
     config=config or Config.from_saved_dict(payload['config'])
@@ -105,7 +107,8 @@ def load_belief_checkpoint(path, config=None):
         model = ExplorationPPOActorCritic(payload['hidden'],
             absolute_positions=payload['architecture'] == ExplorationPPOActorCritic.absolute_architecture)
     else:
-        model=make_model(config, payload['hidden'])
+        model=make_model(config, payload['hidden'],
+            exploration_absolute=payload['architecture']=='polygon_exploration_coma_absolute')
     if model.architecture != payload['architecture']:
         raise ValueError('Checkpoint policy and configured belief task differ')
     state = payload['state_dict']
@@ -294,7 +297,7 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  epochs=4, critic_epochs=4, minibatch_size=32, learning_rate=5e-4,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
-                 coma_advantage='q'):
+                 coma_advantage='q', eval_revisit_guard=False):
     if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
@@ -326,13 +329,17 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                   coma_advantage=coma_advantage,eval_seed=eval_seed,eval_episodes=eval_episodes,
                   checkpoint_kind='weights/target/optimizer; not an exact environment/RNG resume')
 
+    eval_resolvers = ((GUARDED_EXPLORATION_RESOLVER,) if eval_revisit_guard
+                      else ('none', 'score', 'distance'))
+    metadata['evaluation_policies'] = list(eval_resolvers)
+
     def evaluate_at_current():
         nonlocal best
-        for resolver in ('none','score','distance'):
+        for resolver in eval_resolvers:
             summary,_=evaluate_belief(model,config,eval_episodes,eval_seed,resolver)
             evaluation_rows.append(dict(agent_transitions=completed,policy=resolver,**summary))
             print(f'Eval {completed} [{resolver}]: {summary}',flush=True)
-            if resolver=='none':
+            if resolver==eval_resolvers[0]:
                 key=(summary['team_return'],summary['mission_success'])
                 if key>best:
                     best=key
@@ -423,7 +430,10 @@ def command_train(args, config):
             rollout_steps=args.rollout_steps,epochs=args.epochs,critic_epochs=args.critic_epochs or args.epochs,
             minibatch_size=args.minibatch_size or 32,learning_rate=args.learning_rate,
             entropy_coef=args.entropy_coef,policy_clip=args.policy_clip,eval_interval=args.eval_interval,
-            eval_episodes=args.eval_episodes,eval_seed=args.eval_seed,coma_advantage=args.coma_advantage)
+            eval_episodes=args.eval_episodes,eval_seed=args.eval_seed,coma_advantage=args.coma_advantage,
+            checkpoint_interval=(getattr(args, 'exploration_checkpoint_interval', 500000)
+                                 if config.belief_exploration_only else 100000),
+            eval_revisit_guard=getattr(args, 'eval_revisit_guard', False))
 
 
 def command_evaluate(args, config):

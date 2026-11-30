@@ -2,10 +2,11 @@
 # Drone rescue simulation. Allocation targets are sites requiring rescue assistance.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Actor uses absolute positions and exploration-aligned drone inputs.
 # Usage: bash scripts/train_target_allocation.sh [basic|model_based] [steps] [out]
 variant="${1:-basic}"
 steps="${2:-10000000}"
-out="${3:-runs/target_allocation_${variant}}"
+out="${3:-runs/target_allocation_absolute_${variant}}"
 extra=()
 case "$variant" in
   basic) ;;

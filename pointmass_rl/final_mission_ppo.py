@@ -398,15 +398,18 @@ def model_from_checkpoint(path, config, device='cpu'):
     if payload.get('architecture') not in ('target_allocation','target_allocation_temporal'):
         raise ValueError('Target Allocation requires a Target Allocation checkpoint')
     from .final_mission_target_actor import TargetAllocationActorCritic
+    actor_absolute = payload['state_dict']['actor_body.query_encoder.0.weight'].shape[1] == 14
     if payload['architecture']=='target_allocation_temporal':
         from .temporal_critic import TemporalActorCritic
         settings=payload.get('training_settings',{})
         if settings.get('temporal_horizon')!=config.horizon or settings.get('temporal_gamma')!=config.discount_gamma:
             raise ValueError('Temporal checkpoint requires matching horizon and discount')
-        model=TemporalActorCritic(config.n_targets,config.n_agents,payload.get('hidden',64),config.horizon,config.discount_gamma,actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'])
+        model=TemporalActorCritic(config.n_targets,config.n_agents,payload.get('hidden',64),config.horizon,config.discount_gamma,actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'],
+            actor_absolute_positions=actor_absolute)
     else:
         model = TargetAllocationActorCritic(config.n_targets, config.n_agents, payload.get('hidden', 64),
-            actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'])
+            actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'],
+            actor_absolute_positions=actor_absolute)
     load_checkpoint(path, model)
     return model.to(resolve_device(device))
 
@@ -416,6 +419,9 @@ def load_checkpoint(path, model):
         raise ValueError('Checkpoint architecture does not match the requested policy')
     if ('actor_body.time_encoder.weight' in payload['state_dict']) != model.actor_body.time_embedding:
         raise ValueError('Actor time architecture differs: start a new run for vector time embedding; use model_from_checkpoint to evaluate legacy checkpoints')
+    saved_query_width = payload['state_dict']['actor_body.query_encoder.0.weight'].shape[1]
+    if saved_query_width != model.actor_body.query_encoder[0].in_features:
+        raise ValueError('Actor inputs differ; use model_from_checkpoint to load the saved input layout')
     # Reconstruct the saved critic topology before strict loading.
     from .graph_critic import GraphQBody
     saved_self = 'q_body.drone_self.block.self_attn.in_proj_weight' in payload['state_dict']
@@ -766,7 +772,10 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         from .temporal_critic import TemporalActorCritic
         old=checkpoint_payload(initial_checkpoint) if initial_checkpoint else None
         actor_time=(not old) or 'actor_body.time_encoder.weight' in old['state_dict']
-        model=TemporalActorCritic(config.n_targets,config.n_agents,horizon=config.horizon,gamma=config.discount_gamma,actor_time_embedding=actor_time)
+        actor_absolute = old is None or old['state_dict']['actor_body.query_encoder.0.weight'].shape[1] == 14
+        model=TemporalActorCritic(config.n_targets,config.n_agents,horizon=config.horizon,
+            gamma=config.discount_gamma,actor_time_embedding=actor_time,
+            actor_absolute_positions=actor_absolute)
         if old and old['architecture']=='target_allocation':
             current=model.state_dict()
             prefixes=('actor_body.','target_head.','q_body.drone_encoder.','q_body.target_encoder.','q_body.time_encoder.','q_body.target_reads.','q_body.drone_reads.')
@@ -776,8 +785,12 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
             model.target_q_body=deepcopy(model.q_body).requires_grad_(False)
         elif initial_checkpoint:load_checkpoint(initial_checkpoint,model)
     else:
-        model = model_class(config.n_targets, config.n_agents)
-        if initial_checkpoint is not None:load_checkpoint(initial_checkpoint, model)
+        if initial_checkpoint is None:
+            model = model_class(config.n_targets, config.n_agents, actor_absolute_positions=True)
+        else:
+            model = model_from_checkpoint(initial_checkpoint, config, device=device)
+            if model.architecture != model_class.architecture:
+                raise ValueError('Checkpoint architecture does not match the requested policy')
     model.to(device)
     if progress:
         print(f'Training device: {device}', flush=True)
@@ -790,7 +803,11 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     model.training_settings['best_metric'] = best_metric
     if getattr(model, 'drone_velocity', False):
         model.training_settings.update(actor_drone_velocity='self_and_peers_world_vx_vy_over_final_mission_speed', critic_drone_velocity='all_drones_world_vx_vy_over_final_mission_speed')
-    model.training_settings.update(actor_coordinates='self_relative', critic_coordinates='absolute', previous_joint_action='softmax_probabilities')
+    model.training_settings.update(
+        actor_coordinates='absolute' if model.actor_absolute_positions else 'self_relative',
+        critic_coordinates='absolute', previous_joint_action='softmax_probabilities',
+        actor_input_layout='target6_time1_drone7' if model.actor_absolute_positions else 'legacy_target_query',
+        actor_time_embedding=model.actor_body.time_embedding)
     model.training_settings['actor_architecture'] = 'shared_target_scorer_with_teammates'
     model.training_settings.update(actor_architecture='own_target_query_peer_cross_attention', actor_slot_independent_weights=True, actor_attention='unnormalized_sigmoid_positive_messages', actor_activation='silu', actor_feature_normalization=False, actor_body_initialization='pytorch_default', actor_heads=4, actor_layers=2, actor_relation_inputs='previous_probabilities_and_choices_only')
     model.training_settings['actor_intent_active_only'] = True

@@ -85,8 +85,8 @@ def train(args):
     c=command_config(args)
     if args.exploration_ppo and (c.mode != 'belief' or not c.belief_exploration_only):
         raise ValueError('--exploration-ppo requires belief exploration-only mode')
-    if getattr(args, 'eval_revisit_guard', False) and not args.exploration_ppo:
-        raise ValueError('--eval-revisit-guard requires --exploration-ppo')
+    if getattr(args, 'eval_revisit_guard', False) and not c.belief_exploration_only:
+        raise ValueError('--eval-revisit-guard requires belief exploration-only mode')
     if args.target_coma_critic=='temporal' and (c.mode!='known' or args.episodic_assignments):
         raise ValueError('Temporal critic uses standard known-mode per-step PPO training')
     if args.episodic_assignments and c.mode != 'known':
@@ -279,13 +279,13 @@ def main():
     s.choices['train'].add_argument('--exploration-every-step', action='store_true',
         help='Exploration PPO: choose a region and collect a training sample every physics step')
     s.choices['train'].add_argument('--exploration-checkpoint-interval', type=int, default=500000,
-        help='Exploration PPO numbered checkpoint interval in agent transitions (default: 500000)')
+        help='Exploration numbered checkpoint interval in agent transitions (default: 500000)')
     s.choices['train'].add_argument('--eval-workers', type=int, default=4,
         help='Exploration PPO evaluation processes across resolver/episode pairs; 1 runs serially (default: 4)')
     s.choices['train'].add_argument('--eval-screen-episodes', type=int, default=0,
         help='Paired seeds for intermediate exploration PPO screening; 0 evaluates every checkpoint on the full suite')
     s.choices['train'].add_argument('--eval-revisit-guard', action='store_true',
-        help='Evaluate exploration PPO only with the score resolver, entry time limit, and revisit guard')
+        help='Evaluate exploration with the score resolver, entry time limit, and revisit guard')
     s.choices['train'].add_argument('--target-coma-critic', choices=('graph','temporal'), default='graph',
         help='Relational graph Q or deadline-aware completion-time critic')
     s.choices['train'].add_argument('--target-coma-actor', choices=('attention',), default='attention',

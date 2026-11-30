@@ -11,7 +11,7 @@ import torch
 from pointmass_rl.env import Config, final_mission_action, target_remaining_value
 from pointmass_rl.exploration import ExplorationActorCritic, PolygonExplorationWorld
 from pointmass_rl.belief_policy import stack_observations
-from pointmass_rl.belief_training import load_belief_checkpoint, save_belief_checkpoint
+from pointmass_rl.belief_training import load_belief_checkpoint, make_model, save_belief_checkpoint
 
 
 class PolygonExplorationTests(unittest.TestCase):
@@ -20,6 +20,31 @@ class PolygonExplorationTests(unittest.TestCase):
         torch.set_num_threads(1)
         cls.variable_config = Config.load(Path(__file__).resolve().parents[1]/'configs/belief_exploration.json')
         cls.config = replace(cls.variable_config, n_agents=5, n_targets=5, randomize_counts=False)
+
+    def test_absolute_coma_counterfactual_and_checkpoint(self):
+        world = PolygonExplorationWorld(self.config)
+        obs = stack_observations([world.reset(7)])
+        obs['mask'][..., 2:] = False
+        model = make_model(self.config)
+        self.assertEqual(model.architecture, 'polygon_exploration_coma_absolute')
+        self.assertEqual(model.actor_body.query_encoder[0].in_features, 24)
+        distribution = model.distribution(obs)
+        action = distribution.probs.argmax(-1)
+        advantages = model.advantages(obs, action, distribution.probs)
+        actual = model.joint_q(obs, action)
+        for agent in range(world.n):
+            baseline = torch.zeros_like(actual)
+            for alternative in range(2):
+                changed = action.clone()
+                changed[:, agent] = alternative
+                baseline += distribution.probs[:, agent, alternative] * model.joint_q(obs, changed)
+            torch.testing.assert_close(advantages[:, agent], actual-baseline)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'coma.pt'
+            save_belief_checkpoint(path, model, deepcopy(model), self.config, {})
+            loaded, _, _ = load_belief_checkpoint(path)
+            torch.testing.assert_close(loaded.actor_logits(obs), model.actor_logits(obs))
+            torch.testing.assert_close(loaded.joint_q(obs, action), actual)
 
     def test_variable_reset_samples_at_least_one_drone_per_target(self):
         world = PolygonExplorationWorld(self.variable_config)
