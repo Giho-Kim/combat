@@ -263,10 +263,13 @@ class PolygonExplorationWorld(BeliefWorld):
 
 class PolygonQBody(GraphQBody):
     """Original cross-attention and time-conditioned team readout, new inputs."""
-    def __init__(self, hidden):
-        super().__init__(hidden, self_attention=False)
-        self.drone_encoder = nn.Sequential(nn.Linear(DRONE_FEATURES, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
-        self.target_encoder = nn.Sequential(nn.Linear(GAUSSIAN_FEATURES, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
+    def __init__(self, hidden, time_concat=True, absolute_positions=True, compact_drones=True, compact_regions=True):
+        super().__init__(hidden, self_attention=False, time_concat=time_concat, absolute_positions=absolute_positions)
+        self.compact_drones = compact_drones
+        self.compact_regions = compact_regions
+        extra = int(time_concat)
+        self.drone_encoder = nn.Sequential(nn.Linear((5 if compact_drones else DRONE_FEATURES)+extra, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
+        self.target_encoder = nn.Sequential(nn.Linear(GAUSSIAN_FEATURES-2*int(compact_regions)+extra, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
 
     def encode(self, obs, action):
         drones, records = obs['drones'], obs['beliefs']
@@ -277,15 +280,16 @@ class PolygonQBody(GraphQBody):
         chosen = (torch.zeros((drones.shape[0], k, drones.shape[1]), device=drones.device, dtype=torch.bool)
                   if action is None else
                   action[:, None, :] == torch.arange(k, device=action.device)[None, :, None])
-        relative = records[:, :, None, 12:14]-drones[:, None, :, :2]
-        edges = torch.cat((chosen[..., None].float(), obs['previous'].transpose(1, 2)[..., None],
-                           obs['previous_choice'].transpose(1, 2)[..., None], relative), -1)
         mask = valid[:, :, None] & alive[:, None, :]
-        edges = torch.where(mask[..., None], edges, torch.zeros_like(edges))
-        time = self.time_encoder(obs['time'])
-        d = self.drone_encoder(drones.masked_fill(~alive[..., None], 0))+time[:, None]
-        target = self.target_encoder(records.masked_fill(~valid[..., None], 0))+time[:, None]
-        reverse = torch.cat((edges[..., :3], -edges[..., 3:]), -1).transpose(1, 2)
+        edges, reverse = self.relation_edges(
+            chosen, obs['previous'].transpose(1, 2), obs['previous_choice'].transpose(1, 2),
+            drones[..., :2], records[..., 12:14], mask)
+        # Match the actor's physical state; candidate-specific intentions are edges.
+        physical = drones[..., [0, 1, 5, 6, 3]] if self.compact_drones else drones
+        candidates = torch.cat((records[..., :10], records[..., 12:]), -1) if self.compact_regions else records
+        d, target, time = self.encode_entities(
+            physical.masked_fill(~alive[..., None], 0),
+            candidates.masked_fill(~valid[..., None], 0), obs['time'])
         for target_read, drone_read in zip(self.target_reads, self.drone_reads):
             target = target_read(target, d, edges, mask)
             d = drone_read(d, target, reverse, mask.transpose(1, 2))
@@ -295,7 +299,8 @@ class PolygonQBody(GraphQBody):
 class ExplorationActorCritic(BeliefActorCritic):
     architecture = 'polygon_exploration_target_allocation'
 
-    def __init__(self, hidden=64, features=GAUSSIAN_FEATURES):
+    def __init__(self, hidden=64, features=GAUSSIAN_FEATURES, *, critic_time_concat=True, critic_absolute_positions=True,
+                 critic_compact_drones=True, critic_compact_regions=True, critic_peer_attention=True, critic_global_context=False, critic_team_attention_pool=True):
         # Inherit distribution, COMA enumeration and target update, not encoders.
         nn.Module.__init__(self)
         if features != GAUSSIAN_FEATURES:
@@ -306,7 +311,11 @@ class ExplorationActorCritic(BeliefActorCritic):
         self.actor_head = nn.Linear(hidden, 1)
         nn.init.orthogonal_(self.actor_head.weight, gain=.01)
         nn.init.zeros_(self.actor_head.bias)
-        self.q_body = PolygonQBody(hidden)
+        self.q_body = PolygonQBody(hidden, time_concat=critic_time_concat, absolute_positions=critic_absolute_positions,
+                                  compact_drones=critic_compact_drones, compact_regions=critic_compact_regions)
+        if critic_peer_attention:
+            from .peer_critic import PeerPolygonQBody
+            self.q_body = PeerPolygonQBody(hidden, action_conditioned=not self.architecture.startswith('polygon_exploration_decision_ppo'))
         self.q_head = nn.Linear(hidden, 1)
 
     def actor_logits(self, obs):
@@ -347,8 +356,15 @@ class ExplorationPPOActorCritic(ExplorationActorCritic):
 
     absolute_architecture = 'polygon_exploration_decision_ppo_absolute'
 
-    def __init__(self, hidden=64, features=GAUSSIAN_FEATURES, *, absolute_positions=False):
-        super().__init__(hidden, features)
+    def __init__(self, hidden=64, features=GAUSSIAN_FEATURES, *, absolute_positions=False,
+                 critic_time_concat=True, critic_absolute_positions=True, critic_compact_drones=True, critic_compact_regions=True, critic_peer_attention=True, critic_global_context=None, critic_team_attention_pool=True):
+        super().__init__(hidden, features, critic_time_concat=critic_time_concat,
+                         critic_absolute_positions=critic_absolute_positions, critic_compact_drones=critic_compact_drones, critic_compact_regions=critic_compact_regions, critic_peer_attention=critic_peer_attention)
+        if critic_global_context is None:
+            critic_global_context = self.architecture.startswith('polygon_exploration_decision_ppo')
+        if critic_global_context:
+            from .context_value import PolygonContextValueBody
+            self.q_body = PolygonContextValueBody(hidden, team_attention_pool=critic_team_attention_pool)
         self.absolute_positions = absolute_positions
         if absolute_positions:
             self.architecture = self.absolute_architecture

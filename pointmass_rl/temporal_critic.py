@@ -15,18 +15,21 @@ from .graph_critic import GraphQBody
 from .final_mission_target_actor import TargetAllocationActorCritic
 
 class TemporalGraphQBody(GraphQBody):
-    def __init__(self,hidden=64,horizon=100,gamma=1.,self_attention=False):
-        super().__init__(hidden,self_attention=self_attention)
+    def __init__(self,hidden=64,horizon=100,gamma=1.,self_attention=False,time_concat=True,absolute_positions=True,compact_drones=True):
+        super().__init__(hidden,self_attention=self_attention,time_concat=time_concat,absolute_positions=absolute_positions,compact_drones=compact_drones)
         self.horizon=int(horizon);self.gamma=float(gamma)
         for name in ('team_query','team_key','team_value','team_encoder'):delattr(self,name)
-        self.event_head=nn.Sequential(nn.Linear(2*hidden,hidden),nn.SiLU(),nn.Linear(hidden,4*self.horizon))
+        if time_concat:
+            del self.team_query_encoder
+        event_width=hidden+1 if time_concat else 2*hidden
+        self.event_head=nn.Sequential(nn.Linear(event_width,hidden),nn.SiLU(),nn.Linear(hidden,4*self.horizon))
         nn.init.orthogonal_(self.event_head[-1].weight,gain=.01)
         # Horizon-scaled low event hazards prevent an initially saturated Q.
         with torch.no_grad():self.event_head[-1].bias.copy_(torch.tensor([math.log(max(1,horizon)),0.,0.,-math.log(max(1,horizon))]).repeat(horizon))
 
     def event_logs(self,state,action):
         _,target,time,_,exists,raw=self.encode(state,action)
-        logits=self.event_head(torch.cat((target,time.unsqueeze(-2).expand_as(target)),-1)).reshape(*target.shape[:-1],self.horizon,4)
+        logits=self.event_head(torch.cat((target,time.unsqueeze(-2).expand(*target.shape[:-1],time.shape[-1])),-1)).reshape(*target.shape[:-1],self.horizon,4)
         work_units=(raw[...,-1]*2).round().long().clamp(0,2)*exists.long()
         first=logits[...,:3].clone()
         first[...,2]=first[...,2].masked_fill(work_units.unsqueeze(-1)<2,-torch.inf)
@@ -75,10 +78,12 @@ class TemporalGraphQBody(GraphQBody):
 class TemporalActorCritic(TargetAllocationActorCritic):
     architecture='target_allocation_temporal'
     def __init__(self,n_targets,n_agents,hidden=64,horizon=100,gamma=1.,actor_time_embedding=True,
-                 actor_absolute_positions=False):
+                 actor_absolute_positions=False,critic_time_concat=True,critic_absolute_positions=True,critic_compact_drones=True):
         super().__init__(n_targets,n_agents,hidden,actor_time_embedding,
-                         actor_absolute_positions=actor_absolute_positions)
-        self.q_body=TemporalGraphQBody(hidden,horizon,gamma)
+                         actor_absolute_positions=actor_absolute_positions,
+                         critic_time_concat=critic_time_concat,critic_absolute_positions=critic_absolute_positions,critic_compact_drones=critic_compact_drones,critic_peer_attention=False)
+        self.q_body=TemporalGraphQBody(hidden,horizon,gamma,time_concat=critic_time_concat,
+                                       absolute_positions=critic_absolute_positions,compact_drones=critic_compact_drones)
         self.target_q_body=deepcopy(self.q_body).requires_grad_(False)
         self.q_head=nn.Identity();self.target_q_head=nn.Identity()
     def joint_q(self,state,joint_action):return self.q_body(state,joint_action)

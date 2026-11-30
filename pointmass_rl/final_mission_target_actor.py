@@ -260,10 +260,13 @@ class AssignmentCriticBase(TargetHistoryBase):
 class RelationalCriticBase(AssignmentCriticBase):
     """Shared initialization and slot-independent relational online/target Q."""
 
-    def __init__(self, n_targets, n_agents, hidden=64):
+    def __init__(self, n_targets, n_agents, hidden=64, critic_time_concat=True, critic_absolute_positions=True, critic_compact_drones=True, critic_peer_attention=True):
         super().__init__(n_targets, n_agents, hidden)
         from .graph_critic import GraphQBody
-        self.q_body = GraphQBody(hidden)
+        self.q_body = GraphQBody(hidden, time_concat=critic_time_concat, absolute_positions=critic_absolute_positions, compact_drones=critic_compact_drones)
+        if critic_peer_attention:
+            from .peer_critic import PeerTeamQBody
+            self.q_body = PeerTeamQBody(hidden)
         self.target_q_body = deepcopy(self.q_body).requires_grad_(False)
 
     def load_critic_checkpoint(self, path):
@@ -272,6 +275,10 @@ class RelationalCriticBase(AssignmentCriticBase):
         payload = checkpoint_payload(path)
         if payload.get('architecture') != 'target_allocation' or payload.get('hidden', 64) != self.hidden:
             raise ValueError('Critic transfer requires a Target Allocation checkpoint with matching hidden width')
+        from .peer_critic import allocation_critic_from_weights
+        device = next(self.parameters()).device
+        self.q_body = allocation_critic_from_weights(payload['state_dict'], self.hidden).to(device)
+        self.target_q_body = deepcopy(self.q_body).requires_grad_(False)
         for name in ('q_body', 'q_head', 'target_q_body', 'target_q_head'):
             prefix = name + '.'
             weights = {key[len(prefix):]: value for key, value in payload['state_dict'].items()
@@ -306,8 +313,9 @@ class TargetAllocationActorCritic(RelationalCriticBase):
     display_name = 'Target Allocation'
 
     def __init__(self, n_targets, n_agents, hidden=64, actor_time_embedding=True,
-                 actor_absolute_positions=False):
-        super().__init__(n_targets, n_agents, hidden)
+                 actor_absolute_positions=False, critic_time_concat=True, critic_absolute_positions=True, critic_compact_drones=True, critic_peer_attention=True):
+        super().__init__(n_targets, n_agents, hidden, critic_time_concat=critic_time_concat,
+                         critic_absolute_positions=critic_absolute_positions, critic_compact_drones=critic_compact_drones, critic_peer_attention=critic_peer_attention)
         from .attention_actor import AttentionActorBody
         self.actor_absolute_positions = actor_absolute_positions
         self.relative_actor_coordinates = not actor_absolute_positions
@@ -365,3 +373,50 @@ class TargetAllocationActorCritic(RelationalCriticBase):
         peer = torch.cat((peer, probability.unsqueeze(-1), previous.unsqueeze(-1)), -1)
         mask = intent_mask & (identity < .5).unsqueeze(-2)
         return self.actor_body(query, peer, mask)
+
+
+class TargetAllocationValueActorCritic(TargetScoringBase):
+    """Unchanged allocation actor with action-independent all-context team V."""
+    architecture = 'target_allocation_value'
+    algorithm = 'target_ppo'
+    display_name = 'Target Allocation PPO'
+    critic_previous_probabilities = critic_mask_inactive_intent = True
+    critic_final_mission_participants = False
+    actor_previous_actions = critic_previous_actions = drone_velocity = True
+    actor_logits = TargetAllocationActorCritic.actor_logits
+    actor_features = TargetAllocationActorCritic.actor_features
+
+    def __init__(self, n_targets, n_agents, hidden=64, actor_absolute_positions=True, team_attention_pool=True):
+        super().__init__(n_targets, n_agents, hidden)
+        from .attention_actor import AttentionActorBody
+        from .context_value import ContextValueBody
+        self.actor_absolute_positions = actor_absolute_positions
+        self.relative_actor_coordinates = not actor_absolute_positions
+        self.actor_body = AttentionActorBody(hidden, time_embedding=False,
+            query_width=14 if actor_absolute_positions else 13)
+        self.state_dim = 1+6*n_agents+6*n_targets+2*n_agents*n_targets
+        self.critic_body = ContextValueBody(hidden, team_attention_pool=team_attention_pool)
+
+    def observation(self, world, previous_action_probabilities=None, previous_actions=None):
+        base = super().observation(world, previous_action_probabilities)
+        if previous_actions is None:
+            previous_actions = np.full(self.n_agents, -1, dtype=int)
+        previous_actions = np.asarray(previous_actions)
+        if previous_actions.shape != (self.n_agents,) or np.any((previous_actions < -1) | (previous_actions >= self.n_targets)):
+            raise ValueError('previous_actions must contain one target ID or -1 per agent')
+        chosen = np.zeros((self.n_agents, self.n_targets), dtype=np.float32)
+        valid = previous_actions >= 0
+        chosen[np.flatnonzero(valid), previous_actions[valid]] = 1.
+        return np.concatenate((base,
+            np.broadcast_to(chosen.T.reshape(-1), (self.n_agents, chosen.size)),
+            np.broadcast_to(_normalized_drone_velocities(world).reshape(-1), (self.n_agents, 2*self.n_agents))), -1)
+
+    def target_mask(self, obs):
+        if obs.shape[-1] == self.obs_dim:
+            obs = obs[..., :-(self.n_targets*self.n_agents+2*self.n_agents)]
+        return super().target_mask(obs)
+
+    def values(self, state):
+        return self.value_head(self.critic_body(state, n_agents=self.n_agents)).squeeze(-1)
+
+    state_value = values

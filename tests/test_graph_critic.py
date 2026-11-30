@@ -32,6 +32,102 @@ class GraphCriticTests(unittest.TestCase):
         torch.set_num_threads(1)
         torch.manual_seed(29)
 
+    def test_peer_critic_matches_actor_attention_with_current_choices(self):
+        from pointmass_rl.attention_actor import AttentionActorBody
+        model = TargetAllocationActorCritic(3, 2, actor_absolute_positions=True)
+        body = model.q_body
+        self.assertIsInstance(body.attention_body, AttentionActorBody)
+        self.assertEqual(body.attention_body.query_encoder[0].in_features, 15)
+        self.assertEqual(body.attention_body.peer_encoder[0].in_features, 8)
+        self.assertEqual(len(body.attention_body.layers), 2)
+        self.assertIsNone(body.drone_self)
+        fields, action = example(2, 3)
+        time, drones, targets, probabilities, previous = fields
+        query, peers, valid = body.pair_inputs(drones[..., [0, 1, 4, 5, 3]],
+            targets, time, probabilities, previous, drones[..., 2] > .5,
+            targets[..., 2:5].sum(-1) > .5, action)
+        selected = torch.nn.functional.one_hot(action, 3).float()
+        torch.testing.assert_close(query[..., -1], selected)
+        torch.testing.assert_close(peers[..., -1], selected.transpose(1, 2))
+        # Per-drone batching must equal the actor body's full pair calculation.
+        mask = valid[..., None] & (drones[..., 2] > .5)[:, None, None, :]
+        mask = mask & ~torch.eye(2, dtype=torch.bool)[None, :, None, :]
+        encoded = body.attention_body(query, peers[:, None].expand(-1, 2, -1, -1, -1), mask)
+        messages = torch.sigmoid(body.team_gate(encoded))*torch.nn.functional.softplus(body.team_value(encoded))
+        expected = body.team_encoder(torch.cat(((messages*valid[..., None]).sum((1, 2)), time), -1))
+        torch.testing.assert_close(body(pack(*fields), action), expected)
+
+    def test_peer_critic_is_invariant_to_drone_and_candidate_order(self):
+        model = TargetAllocationActorCritic(4, 3)
+        fields, action = example(3, 4)
+        time, drones, targets, probs, previous = fields
+        dp, tp = torch.tensor([2, 0, 1]), torch.tensor([3, 1, 0, 2])
+        reordered = pack(time, drones[:, dp], targets[:, tp], probs[:, dp][:, :, tp], previous[:, dp][:, :, tp])
+        torch.testing.assert_close(model.joint_q(pack(*fields), action),
+            model.joint_q(reordered, torch.argsort(tp)[action[:, dp]]), atol=2e-5, rtol=1e-5)
+
+    def test_scalar_time_is_concatenated_before_entity_encoding(self):
+        body = GraphQBody()
+        fields, action = example(3, 4)
+        time = torch.tensor([[.2], [.7]], requires_grad=True)
+        fields = (time, *fields[1:])
+        captured = {}
+        handles = [
+            body.drone_encoder.register_forward_pre_hook(
+                lambda module, args: captured.update(drones=args[0])),
+            body.target_encoder.register_forward_pre_hook(
+                lambda module, args: captured.update(targets=args[0]))]
+        value = body(pack(*fields), action)
+        for handle in handles:
+            handle.remove()
+        self.assertFalse(hasattr(body, 'time_encoder'))
+        self.assertEqual(body.team_encoder[0].in_features, 65)
+        for key, count in (('drones', 3), ('targets', 4)):
+            self.assertEqual(captured[key].shape, (2, count, 6 if key == 'drones' else 7))
+            torch.testing.assert_close(captured[key][..., -1], time.expand(-1, count))
+        drones = fields[1]
+        torch.testing.assert_close(captured['drones'][..., :5], drones[..., [0, 1, 4, 5, 3]])
+        value.square().sum().backward()
+        self.assertTrue(torch.isfinite(time.grad).all())
+        self.assertGreater(time.grad.abs().sum().item(), 0)
+
+    def test_relation_edges_use_absolute_coordinates_in_both_directions(self):
+        body = GraphQBody()
+        fields, action = example(2, 3)
+        time, drones, targets, probabilities, previous = fields
+        captured = {}
+        handles = [
+            body.target_reads[0].register_forward_pre_hook(
+                lambda module, args: captured.update(forward=args[2].detach().clone())),
+            body.drone_reads[0].register_forward_pre_hook(
+                lambda module, args: captured.update(reverse=args[2].detach().clone()))]
+        body(pack(*fields), action)
+        for handle in handles:
+            handle.remove()
+        edges = captured['forward']
+        self.assertEqual(edges.shape, (2, 3, 2, 7))
+        torch.testing.assert_close(edges[..., 0], torch.nn.functional.one_hot(action, 3).transpose(1, 2).float())
+        torch.testing.assert_close(edges[..., 1], probabilities.transpose(1, 2))
+        torch.testing.assert_close(edges[..., 2], previous.transpose(1, 2))
+        torch.testing.assert_close(edges[..., 3:5], targets[:, :, None, :2].expand(-1, -1, 2, -1))
+        torch.testing.assert_close(edges[..., 5:7], drones[:, None, :, :2].expand(-1, 3, -1, -1))
+        torch.testing.assert_close(captured['reverse'], edges.transpose(1, 2))
+
+    def test_legacy_time_embedding_checkpoint(self):
+        model = TargetAllocationActorCritic(3, 2, critic_time_concat=False, critic_absolute_positions=False,
+                                          critic_compact_drones=False, critic_peer_attention=False)
+        fields, action = example(2, 3)
+        with TemporaryDirectory() as directory:
+            path = Path(directory)/'legacy_time.pt'
+            save_checkpoint(path, model, {})
+            restored = model_from_checkpoint(path, Config(n_agents=2, min_agents=2,
+                                                         n_targets=3, min_targets=3))
+            self.assertFalse(restored.q_body.time_concat)
+            self.assertFalse(restored.q_body.absolute_positions)
+            self.assertFalse(restored.q_body.compact_drones)
+            torch.testing.assert_close(restored.joint_q(pack(*fields), action),
+                                       model.joint_q(pack(*fields), action))
+
     def test_same_weights_accept_different_slot_counts(self):
         model = TargetAllocationActorCritic(5, 5)
         other = TargetAllocationActorCritic(12, 8)

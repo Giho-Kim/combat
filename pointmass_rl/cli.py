@@ -89,6 +89,8 @@ def train(args):
         raise ValueError('--eval-revisit-guard requires belief exploration-only mode')
     if args.target_coma_critic=='temporal' and (c.mode!='known' or args.episodic_assignments):
         raise ValueError('Temporal critic uses standard known-mode per-step PPO training')
+    if args.target_coma_critic=='value' and (c.mode!='known' or args.episodic_assignments):
+        raise ValueError('Value critic uses standard known-mode per-step PPO training')
     if args.episodic_assignments and c.mode != 'known':
         raise ValueError('--episodic-assignments requires Target Allocation')
     if args.failure_replay_probability and (c.mode!='known' or args.episodic_assignments):
@@ -158,6 +160,7 @@ def train(args):
             eval_deadline_mask=args.eval_deadline_mask,
             eval_interval=args.eval_interval,eval_episodes=args.eval_episodes,eval_seed=args.eval_seed,
             best_path=out/'best.pt',latest_path=out/'latest.pt',checkpoint_dir=out,
+            checkpoint_interval=args.checkpoint_interval,
             n_envs=args.n_envs,diagnostics_path=out/'training_updates.csv',algorithm=args.algorithm,device=args.device,
             start_transitions=start_transitions,previous_best_key=previous_best_key,
             failure_replay_probability=args.failure_replay_probability,failure_pool_size=args.failure_pool_size)
@@ -278,14 +281,16 @@ def main():
         help='Exploration PPO: choose a region and collect a training sample every physics step')
     s.choices['train'].add_argument('--exploration-checkpoint-interval', type=int, default=500000,
         help='Exploration numbered checkpoint interval in agent transitions (default: 500000)')
+    s.choices['train'].add_argument('--checkpoint-interval', type=int, default=500000,
+        help='Target Allocation numbered checkpoint interval in agent transitions (default: 500000)')
     s.choices['train'].add_argument('--eval-workers', type=int, default=4,
         help='Exploration PPO evaluation processes across resolver/episode pairs; 1 runs serially (default: 4)')
     s.choices['train'].add_argument('--eval-screen-episodes', type=int, default=0,
         help='Paired seeds for intermediate exploration PPO screening; 0 evaluates every checkpoint on the full suite')
     s.choices['train'].add_argument('--eval-revisit-guard', action='store_true',
         help='Evaluate exploration with the score resolver, entry time limit, and revisit guard')
-    s.choices['train'].add_argument('--target-coma-critic', choices=('graph','temporal'), default='graph',
-        help='Relational graph Q or deadline-aware completion-time critic')
+    s.choices['train'].add_argument('--target-coma-critic', '--target-critic', choices=('value','graph','temporal'), default='graph',
+        help='All-context state V (value), peer-attention Q (graph), or completion-time critic (temporal)')
     s.choices['train'].add_argument('--target-coma-actor', choices=('attention',), default='attention',
         help='Target Allocation peer-attention actor')
     s.choices['train'].add_argument('--critic-epochs', type=int, default=None,
@@ -339,7 +344,7 @@ def main():
             p.error('--eval-workers must be positive')
         if a.eval_screen_episodes < 0:
             p.error('--eval-screen-episodes must be nonnegative')
-        a.algorithm = 'target_coma'
+        a.algorithm = 'target_allocation' if a.target_coma_critic == 'value' else 'target_coma'
         if a.model_based_advantage:
             a.lookahead_credit = 1.0
         for key in ('critic_epochs', 'critic_minibatch_size'):
@@ -350,6 +355,7 @@ def main():
                 p.error(f'--{key.replace("_", "-")} must be in (0, 1]')
         if a.learning_rate <= 0: p.error('--learning-rate must be positive')
         if a.minibatch_size is not None and a.minibatch_size <= 0: p.error('--minibatch-size must be positive')
+        if a.checkpoint_interval <= 0: p.error('--checkpoint-interval must be positive')
         if a.entropy_coef < 0: p.error('--entropy-coef must be nonnegative')
         if not 0 < a.policy_clip < 1: p.error('--policy-clip must be in (0, 1)')
         if a.policy_temperature <= 0: p.error('--policy-temperature must be positive')

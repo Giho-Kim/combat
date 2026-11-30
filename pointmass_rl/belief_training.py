@@ -32,12 +32,17 @@ def make_world(config):
     return BeliefWorld(config)
 
 
-def make_model(config, hidden=64, *, exploration_absolute=True):
+def make_model(config, hidden=64, *, exploration_absolute=True, critic_time_concat=True, critic_absolute_positions=True,
+               critic_compact_drones=True, critic_compact_regions=True, critic_peer_attention=True, critic_global_context=False, critic_team_attention_pool=True):
     if config.belief_exploration_only:
         from .exploration import ExplorationActorCritic, ExplorationCOMAActorCritic
         if exploration_absolute:
-            return ExplorationCOMAActorCritic(hidden, absolute_positions=True)
-        return ExplorationActorCritic(hidden)
+            return ExplorationCOMAActorCritic(hidden, absolute_positions=True, critic_time_concat=critic_time_concat,
+                                             critic_absolute_positions=critic_absolute_positions,
+                                             critic_compact_drones=critic_compact_drones, critic_compact_regions=critic_compact_regions, critic_peer_attention=critic_peer_attention, critic_global_context=critic_global_context, critic_team_attention_pool=critic_team_attention_pool)
+        return ExplorationActorCritic(hidden, critic_time_concat=critic_time_concat,
+                                     critic_absolute_positions=critic_absolute_positions,
+                                     critic_compact_drones=critic_compact_drones, critic_compact_regions=critic_compact_regions, critic_peer_attention=critic_peer_attention, critic_global_context=critic_global_context, critic_team_attention_pool=critic_team_attention_pool)
     return BeliefActorCritic(hidden, features=GAUSSIAN_FEATURES
                             if config.belief_representation == 'gaussian_uniform' else 14)
 
@@ -58,6 +63,12 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
                        sensor_model=('distance/angle cosine-squared probabilities; cell-integrated misses'
                                      if config.belief_soft_detection else 'hard field of view'),
                        initial_intel_association='position/type likelihood; no hidden formation labels'))
+    if hasattr(model, 'q_body'):
+        payload['training_settings']['critic_time_input'] = (
+            'scalar_concat' if model.q_body.time_concat else 'embedding_add')
+        payload['training_settings']['critic_relation_coordinates'] = (
+            'absolute_candidate_and_drone_in_pair_tokens' if getattr(model.q_body, 'peer_attention', False) else
+            ('absolute_target_xy_drone_xy' if model.q_body.absolute_positions else 'relative_xy'))
     if optimizer is not None:
         payload['optimizer_state_dict']=optimizer.state_dict()
     if config.belief_representation == 'gaussian_uniform':
@@ -73,6 +84,10 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
             report_association=config.belief_report_association,
             background_type_prior=list(config.belief_background_type_prior))
     if config.belief_exploration_only:
+        payload['training_settings']['critic_attention'] = ('actor_peer_attention' if getattr(model.q_body, 'peer_attention', False) else 'bidirectional_graph')
+        payload['training_settings']['critic_region_features'] = 16 if model.q_body.compact_regions else 18
+        payload['training_settings']['critic_drone_input'] = (
+            'absolute_xy_velocity_xy_busy' if model.q_body.compact_drones else 'legacy_drone14')
         payload['training_settings'].update(shared_encoder=False,
             policy='Target Allocation peer actor and cross-attention Q; separate encoders',
             update='Q warm-up; PPO with COMA advantages and auxiliary Q loss',
@@ -85,6 +100,23 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
                 policy='Target Allocation peer actor and action-independent graph V; separate encoders',
                 update='complete polygon decisions; full-episode Monte Carlo return minus behavior V; PPO',
                 discount='physical-step gamma within/across options; no GAE or Q bootstrap')
+        if getattr(model.q_body, 'peer_attention', False):
+            value = not model.q_body.action_conditioned
+            payload['training_settings'].update(
+                policy='separate actor and critic with candidate-conditioned peer attention',
+                critic='actor_shaped_peer_attention_team_V' if value else 'actor_shaped_peer_attention_team_Q',
+                critic_action_encoding='none' if value else 'own_and_peer_current_choice_for_each_candidate',
+                critic_team_input='masked_gated_sum_of_all_drone_candidate_pairs_then_time_concat',
+                critic_query_width=24 if value else 25, critic_peer_width=7 if value else 8)
+    if getattr(getattr(model, 'q_body', None), 'global_context', False):
+        payload['training_settings'].update(critic='all_context_pair_query_team_V',
+            critic_attention='actor_rule_all_candidates_and_peer_candidate_relations',
+            critic_action_encoding='none', critic_query_width=24,
+            critic_candidate_token_width=19, critic_peer_token_width=24,
+            critic_team_input=('learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat'
+                if model.q_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
+            critic_pooling='team_query_softmax_attention' if model.q_body.team_attention_pool else 'gated_sum',
+            critic_pool_queries=1 if model.q_body.team_attention_pool else 0)
     torch.save(payload,Path(path))
 
 
@@ -100,15 +132,17 @@ def load_belief_checkpoint(path, config=None):
     features = GAUSSIAN_FEATURES if config.belief_representation == 'gaussian_uniform' else 14
     if features != payload.get('features', 14):
         raise ValueError('Checkpoint belief representation differs from config; train a new model for gaussian_uniform')
+    from .peer_critic import critic_options
+    options = critic_options(payload['state_dict'])
     if payload['architecture'] in ('polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
         if not config.belief_exploration_only:
             raise ValueError('Decision PPO checkpoint requires exploration-only config')
         from .exploration import ExplorationPPOActorCritic
         model = ExplorationPPOActorCritic(payload['hidden'],
-            absolute_positions=payload['architecture'] == ExplorationPPOActorCritic.absolute_architecture)
+            absolute_positions=payload['architecture'] == ExplorationPPOActorCritic.absolute_architecture, **options)
     else:
         model=make_model(config, payload['hidden'],
-            exploration_absolute=payload['architecture']=='polygon_exploration_coma_absolute')
+            exploration_absolute=payload['architecture']=='polygon_exploration_coma_absolute', **options)
     if model.architecture != payload['architecture']:
         raise ValueError('Checkpoint policy and configured belief task differ')
     state = payload['state_dict']

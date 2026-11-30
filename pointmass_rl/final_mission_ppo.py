@@ -395,21 +395,33 @@ def checkpoint_payload(path):
 
 def model_from_checkpoint(path, config, device='cpu'):
     payload = checkpoint_payload(path)
-    if payload.get('architecture') not in ('target_allocation','target_allocation_temporal'):
+    if payload.get('architecture') not in ('target_allocation','target_allocation_temporal','target_allocation_value'):
         raise ValueError('Target Allocation requires a Target Allocation checkpoint')
     from .final_mission_target_actor import TargetAllocationActorCritic
+    if payload['architecture'] == 'target_allocation_value':
+        from .final_mission_target_actor import TargetAllocationValueActorCritic
+        model = TargetAllocationValueActorCritic(config.n_targets, config.n_agents, payload.get('hidden', 64),
+            actor_absolute_positions=payload['state_dict']['actor_body.query_encoder.0.weight'].shape[1] == 14,
+            team_attention_pool='critic_body.team_query' in payload['state_dict'])
+        load_checkpoint(path, model)
+        return model.to(resolve_device(device))
     actor_absolute = payload['state_dict']['actor_body.query_encoder.0.weight'].shape[1] == 14
+    from .peer_critic import critic_options
+    options = critic_options(payload['state_dict'])
+    options.pop('critic_compact_regions')
+    options.pop('critic_global_context')
     if payload['architecture']=='target_allocation_temporal':
         from .temporal_critic import TemporalActorCritic
         settings=payload.get('training_settings',{})
         if settings.get('temporal_horizon')!=config.horizon or settings.get('temporal_gamma')!=config.discount_gamma:
             raise ValueError('Temporal checkpoint requires matching horizon and discount')
+        options.pop('critic_peer_attention')
         model=TemporalActorCritic(config.n_targets,config.n_agents,payload.get('hidden',64),config.horizon,config.discount_gamma,actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'],
-            actor_absolute_positions=actor_absolute)
+            actor_absolute_positions=actor_absolute, **options)
     else:
         model = TargetAllocationActorCritic(config.n_targets, config.n_agents, payload.get('hidden', 64),
             actor_time_embedding='actor_body.time_encoder.weight' in payload['state_dict'],
-            actor_absolute_positions=actor_absolute)
+            actor_absolute_positions=actor_absolute, **options)
     load_checkpoint(path, model)
     return model.to(resolve_device(device))
 
@@ -422,12 +434,24 @@ def load_checkpoint(path, model):
     saved_query_width = payload['state_dict']['actor_body.query_encoder.0.weight'].shape[1]
     if saved_query_width != model.actor_body.query_encoder[0].in_features:
         raise ValueError('Actor inputs differ; use model_from_checkpoint to load the saved input layout')
-    # Reconstruct the saved critic topology before strict loading.
-    from .graph_critic import GraphQBody
-    saved_self = 'q_body.drone_self.block.self_attn.in_proj_weight' in payload['state_dict']
-    if (model.q_body.drone_self is not None) != saved_self:
-        device = next(model.parameters()).device
-        model.q_body = GraphQBody(model.hidden, self_attention=saved_self).to(device)
+    if model.architecture == 'target_allocation_value':
+        saved_pool = 'critic_body.team_query' in payload['state_dict']
+        if model.critic_body.team_attention_pool != saved_pool:
+            from .context_value import ContextValueBody
+            model.critic_body = ContextValueBody(model.hidden, team_attention_pool=saved_pool).to(next(model.parameters()).device)
+        model.load_state_dict(payload['state_dict'])
+        model.training_settings = payload.get('training_settings', {})
+        return payload.get('metadata', {})
+    # Match the saved topology exactly; old graph checkpoints keep their behavior.
+    from .peer_critic import allocation_critic_from_weights
+    temporal = model.architecture == 'target_allocation_temporal'
+    kwargs = dict(horizon=model.q_body.horizon, gamma=model.q_body.gamma) if temporal else {}
+    device = next(model.parameters()).device
+    saved_body = {key[len('q_body.'):]: value for key, value in payload['state_dict'].items()
+                  if key.startswith('q_body.')}
+    current_body = model.q_body.state_dict()
+    if current_body.keys() != saved_body.keys() or any(current_body[key].shape != saved_body[key].shape for key in current_body):
+        model.q_body = allocation_critic_from_weights(payload['state_dict'], model.hidden, **kwargs).to(device)
         model.target_q_body = deepcopy(model.q_body).requires_grad_(False)
     model.load_state_dict(payload['state_dict'])
     model.training_settings = payload.get('training_settings', {})
@@ -726,8 +750,8 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     rng = np.random.default_rng(seed)
     if coma_advantage not in ('q', 'sampled_return'):
         raise ValueError('coma_advantage must be q or sampled_return')
-    if target_coma_critic not in ('graph','temporal') or target_coma_actor != 'attention' or actor_target_distances:
-        raise ValueError('Target Allocation requires attention actor and graph/temporal critic')
+    if target_coma_critic not in ('graph','temporal','value') or target_coma_actor != 'attention' or actor_target_distances:
+        raise ValueError('Target Allocation requires attention actor and value/graph/temporal critic')
     if not 0 <= training_b12_probability <= 1:
         raise ValueError('training_b12_probability must be between zero and one')
     if training_b12_probability and (not _uses_balanced_thresholds(config)):
@@ -766,6 +790,9 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         else:curriculum.reset(world,rng)
     from .final_mission_target_actor import TargetAllocationActorCritic
     model_class = TargetAllocationActorCritic
+    if target_coma_critic == 'value':
+        from .final_mission_target_actor import TargetAllocationValueActorCritic
+        model_class = TargetAllocationValueActorCritic
     if target_coma_critic=='temporal':
         if guided_training or lookahead_credit or deadline_mask:
             raise ValueError('Temporal critic requires the unmodified reward and action space')
@@ -773,9 +800,15 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         old=checkpoint_payload(initial_checkpoint) if initial_checkpoint else None
         actor_time=(not old) or 'actor_body.time_encoder.weight' in old['state_dict']
         actor_absolute = old is None or old['state_dict']['actor_body.query_encoder.0.weight'].shape[1] == 14
+        from .peer_critic import critic_options
+        saved_options = critic_options(old['state_dict']) if old else {}
+        critic_time_concat = saved_options.get('critic_time_concat', True)
+        critic_absolute = saved_options.get('critic_absolute_positions', True)
+        critic_compact = saved_options.get('critic_compact_drones', True)
         model=TemporalActorCritic(config.n_targets,config.n_agents,horizon=config.horizon,
             gamma=config.discount_gamma,actor_time_embedding=actor_time,
-            actor_absolute_positions=actor_absolute)
+            actor_absolute_positions=actor_absolute,critic_time_concat=critic_time_concat,
+            critic_absolute_positions=critic_absolute, critic_compact_drones=critic_compact)
         if old and old['architecture']=='target_allocation':
             current=model.state_dict()
             prefixes=('actor_body.','target_head.','q_body.drone_encoder.','q_body.target_encoder.','q_body.time_encoder.','q_body.target_reads.','q_body.drone_reads.')
@@ -794,6 +827,7 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     model.to(device)
     if progress:
         print(f'Training device: {device}', flush=True)
+    critic_body = model.q_body if isinstance(model, _TargetQBase) else model.critic_body
     model.training_settings = dict(device=str(device), n_envs=n_envs, rollout_steps=rollout_steps, epochs=epochs, minibatch_size=minibatch_size, learning_rate=learning_rate, critic_learning_rate=learning_rate, adam_epsilon=1e-05, hidden=64, initial_checkpoint=str(initial_checkpoint) if initial_checkpoint is not None else None, optimizer_reinitialized=initial_checkpoint is not None, actor_target_distances=actor_target_distances, training_b12_probability=training_b12_probability, activation='relu', feature_normalization=True, orthogonal=True, actor_gain=0.01, value_normalization=True, huber_delta=10.0, value_clipping=0.2, policy_clipping=policy_clip, entropy_coef=entropy_coef, policy_temperature=policy_temperature, target_type_encoding='one_hot', actor_sample_mode=actor_samples, actor_minibatches='decision_rows_only' if actor_decision_minibatches else 'all_rollout_rows', guided_training=guided_training, lookahead_credit=lookahead_credit, deadline_mask=deadline_mask, lookahead_credit_description='auxiliary_counterfactual_assignment_completion_score_forecast' if lookahead_credit else None, progress_shaping_scale=1.0 if guided_training else 0.0, switch_cost=0.02 if guided_training else 0.0, training_reward='target_value_type3_1_type2_2_type1_5', success_bonus=0.0, completion_score_reward_rate=PROGRESS_REWARD_RATE, value_loss_coef=1.0, max_grad_norm=5.0, recurrent=False, gamma=config.discount_gamma, gae_lambda=config.gae_lambda, finite_horizon_terminal=True, rollout_execution='synchronous_batched', decision_interval=config.decision_interval, commit_target=config.commit_target, training_distribution='B12_mixture_with_uniform_B_distance_25_58' if training_b12_probability else 'uniform_B_5_8_9_11_12_distance_25_58' if evaluation_task_for_episode(config, 0) is not None else 'uniform_agent_target_counts_random_majority_F1_iid_types' if config.randomize_counts and config.randomize_target_composition else 'random', selection_allocation='direct_joint_action_no_rejection_or_reselection')
     model.training_settings.update(failure_replay_probability=failure_replay_probability,failure_pool_size=failure_pool_size,curriculum='oracle_gap_prioritized_initial_layouts' if curriculum else None)
     model.training_settings['evaluation_allocation'] = 'actor_score_priority_rejection_reselection'
@@ -807,7 +841,12 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         actor_coordinates='absolute' if model.actor_absolute_positions else 'self_relative',
         critic_coordinates='absolute', previous_joint_action='softmax_probabilities',
         actor_input_layout='target6_time1_drone7' if model.actor_absolute_positions else 'legacy_target_query',
-        actor_time_embedding=model.actor_body.time_embedding)
+        actor_time_embedding=model.actor_body.time_embedding,
+        critic_time_input='scalar_concat' if critic_body.time_concat else 'embedding_add',
+        critic_drone_input='absolute_xy_velocity_xy_busy' if critic_body.compact_drones else 'legacy_drone6',
+        critic_attention='actor_peer_attention' if getattr(critic_body, 'peer_attention', False) else 'bidirectional_graph',
+        critic_relation_coordinates=('absolute_candidate_and_drone_in_pair_tokens' if getattr(critic_body, 'peer_attention', False) else
+            ('absolute_target_xy_drone_xy' if critic_body.absolute_positions else 'relative_xy')))
     model.training_settings['actor_architecture'] = 'shared_target_scorer_with_teammates'
     model.training_settings.update(actor_architecture='own_target_query_peer_cross_attention', actor_slot_independent_weights=True, actor_attention='unnormalized_sigmoid_positive_messages', actor_activation='silu', actor_feature_normalization=False, actor_body_initialization='pytorch_default', actor_heads=4, actor_layers=2, actor_relation_inputs='previous_probabilities_and_choices_only')
     model.training_settings['actor_intent_active_only'] = True
@@ -829,7 +868,21 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         if lookahead_credit:
             model.training_settings['algorithm'] = 'model_assisted_counterfactual_ppo'
             model.training_settings['actor_advantage'] += f'+{lookahead_credit:g}*counterfactual_assignment_completion_score_forecast'
-    model.training_settings['critic_type_self_attention'] = model.q_body.drone_self is not None
+    model.training_settings['critic_type_self_attention'] = critic_body.drone_self is not None
+    if getattr(critic_body, 'peer_attention', False):
+        model.training_settings.update(critic='actor_shaped_peer_attention_team_Q_with_target_Q',
+            critic_action_encoding='own_and_peer_current_choice_for_each_candidate',
+            critic_team_input='masked_gated_sum_of_all_drone_candidate_pairs_then_time_concat',
+            critic_attention='actor_peer_attention', critic_query_width=15, critic_peer_width=8)
+    if target_coma_critic == 'value':
+        model.training_settings.update(algorithm='ppo', critic='all_context_pair_query_team_V',
+            actor_advantage='GAE_with_state_value', critic_action_encoding='none',
+            critic_attention='actor_rule_all_candidates_and_peer_candidate_relations',
+            critic_query_width=14, critic_candidate_token_width=9, critic_peer_token_width=14,
+            critic_team_input=('learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat'
+                if critic_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
+            critic_pooling='team_query_softmax_attention' if critic_body.team_attention_pool else 'gated_sum',
+            critic_pool_queries=1 if critic_body.team_attention_pool else 0)
     if target_coma_critic=='temporal':
         model.training_settings.update(critic='target_completion_time_distribution',temporal_horizon=config.horizon,temporal_gamma=config.discount_gamma,q_target='observed_completion_paths_with_censoring',temporal_work_units_cap=2,critic_team_input='sum_expected_target_rewards_before_deadline',critic_loss='completion_path_negative_log_likelihood',huber_delta=None)
     optimizers = _optimizers(model, learning_rate)

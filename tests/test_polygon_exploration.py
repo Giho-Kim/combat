@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from pointmass_rl.env import Config, final_mission_action, target_remaining_value
-from pointmass_rl.exploration import ExplorationActorCritic, PolygonExplorationWorld
+from pointmass_rl.exploration import ExplorationActorCritic, ExplorationPPOActorCritic, PolygonExplorationWorld
 from pointmass_rl.belief_policy import stack_observations
 from pointmass_rl.belief_training import load_belief_checkpoint, make_model, save_belief_checkpoint
 
@@ -26,6 +26,8 @@ class PolygonExplorationTests(unittest.TestCase):
         obs = stack_observations([world.reset(7)])
         obs['mask'][..., 2:] = False
         model = make_model(self.config)
+        self.assertEqual(model.q_body.attention_body.query_encoder[0].in_features, 25)
+        self.assertEqual(model.q_body.attention_body.peer_encoder[0].in_features, 8)
         self.assertEqual(model.architecture, 'polygon_exploration_coma_absolute')
         self.assertEqual(model.actor_body.query_encoder[0].in_features, 24)
         distribution = model.distribution(obs)
@@ -45,6 +47,106 @@ class PolygonExplorationTests(unittest.TestCase):
             loaded, _, _ = load_belief_checkpoint(path)
             torch.testing.assert_close(loaded.actor_logits(obs), model.actor_logits(obs))
             torch.testing.assert_close(loaded.joint_q(obs, action), actual)
+
+    def test_peer_state_value_has_no_current_action_input(self):
+        world = PolygonExplorationWorld(self.config)
+        obs = stack_observations([world.reset(7)])
+        model = ExplorationPPOActorCritic(absolute_positions=True)
+        self.assertFalse(model.q_body.action_conditioned)
+        self.assertEqual(model.q_body.query_encoder[0].in_features, 24)
+        self.assertEqual(model.q_body.peer_encoder[0].in_features, 24)
+        value = model.state_value(obs)
+        with self.assertRaises(ValueError):
+            model.q_body(obs, torch.zeros_like(obs['previous_choice'][..., 0], dtype=torch.long))
+        value.square().sum().backward()
+        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.q_body.parameters()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'peer_value.pt'
+            save_belief_checkpoint(path, model, deepcopy(model), self.config, {})
+            loaded, _, _ = load_belief_checkpoint(path)
+            torch.testing.assert_close(loaded.state_value(obs), value)
+
+    def test_legacy_context_value_checkpoint_keeps_gated_sum(self):
+        obs = stack_observations([PolygonExplorationWorld(self.config).reset(7)])
+        model = ExplorationPPOActorCritic(absolute_positions=True, critic_team_attention_pool=False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'old_context_value.pt'
+            save_belief_checkpoint(path, model, deepcopy(model), self.config, {})
+            loaded, _, _ = load_belief_checkpoint(path)
+            self.assertFalse(loaded.q_body.team_attention_pool)
+            torch.testing.assert_close(loaded.state_value(obs), model.state_value(obs))
+
+    def test_critic_scalar_time_and_legacy_checkpoint(self):
+        world = PolygonExplorationWorld(self.config)
+        obs = stack_observations([world.reset(7)])
+        model = make_model(self.config, critic_peer_attention=False, critic_global_context=False)
+        captured = {}
+        handles = [
+            model.q_body.drone_encoder.register_forward_pre_hook(
+                lambda module, args: captured.update(drones=args[0])),
+            model.q_body.target_encoder.register_forward_pre_hook(
+                lambda module, args: captured.update(targets=args[0]))]
+        relation_inputs = []
+        handles.append(model.q_body.target_reads[0].register_forward_pre_hook(
+            lambda module, args: relation_inputs.append(args[2].detach().clone())))
+        action = model.distribution(obs).probs.argmax(-1)
+        model.joint_q(obs, action)
+        for handle in handles:
+            handle.remove()
+        edges = relation_inputs[0]
+        self.assertEqual(edges.shape[-1], 7)
+        torch.testing.assert_close(edges[..., 3:5],
+            obs['beliefs'][:, :, None, 12:14].expand(-1, -1, world.n, -1))
+        torch.testing.assert_close(edges[..., 5:7],
+            obs['drones'][:, None, :, :2].expand(-1, world.action_count, -1, -1))
+        self.assertEqual(captured['drones'].shape[-1], 6)
+        torch.testing.assert_close(captured['drones'][..., :5], obs['drones'][..., [0, 1, 5, 6, 3]])
+        self.assertEqual(captured['targets'].shape[-1], 17)
+        torch.testing.assert_close(captured['targets'][..., :16],
+            torch.cat((obs['beliefs'][..., :10], obs['beliefs'][..., 12:]), -1))
+        for values in captured.values():
+            torch.testing.assert_close(values[..., -1], obs['time'].expand(-1, values.shape[1]))
+        legacy = ExplorationPPOActorCritic(absolute_positions=True, critic_time_concat=False,
+                                          critic_absolute_positions=False, critic_compact_drones=False,
+                                          critic_compact_regions=False, critic_peer_attention=False, critic_global_context=False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'legacy_time.pt'
+            save_belief_checkpoint(path, legacy, deepcopy(legacy), self.config, {})
+            loaded, _, _ = load_belief_checkpoint(path)
+            self.assertFalse(loaded.q_body.time_concat)
+            self.assertFalse(loaded.q_body.absolute_positions)
+            self.assertFalse(loaded.q_body.compact_drones)
+            self.assertFalse(loaded.q_body.compact_regions)
+            torch.testing.assert_close(loaded.state_value(obs), legacy.state_value(obs))
+
+    def test_critic_ignores_removed_region_fields_and_loads_previous_layout(self):
+        world = PolygonExplorationWorld(self.config)
+        obs = stack_observations([world.reset(7)])
+        model = make_model(self.config)
+        action = model.distribution(obs).probs.argmax(-1)
+        expected = model.joint_q(obs, action)
+        changed = {key: value.clone() for key, value in obs.items()}
+        changed['beliefs'][..., 10:12] = 123.
+        torch.testing.assert_close(model.joint_q(changed, action), expected)
+        legacy = ExplorationPPOActorCritic(absolute_positions=True, critic_compact_regions=False, critic_peer_attention=False, critic_global_context=False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'legacy_regions.pt'
+            save_belief_checkpoint(path, legacy, deepcopy(legacy), self.config, {})
+            loaded, _, _ = load_belief_checkpoint(path)
+            self.assertFalse(loaded.q_body.compact_regions)
+            torch.testing.assert_close(loaded.state_value(obs), legacy.state_value(obs))
+
+    def test_critic_ignores_removed_drone_fields(self):
+        world = PolygonExplorationWorld(self.config)
+        obs = stack_observations([world.reset(7)])
+        model = make_model(self.config)
+        action = model.distribution(obs).probs.argmax(-1)
+        expected = model.joint_q(obs, action)
+        changed = {key: value.clone() for key, value in obs.items()}
+        changed['drones'][..., [2, 4, 7, 8, 9, 10, 11, 12, 13]] = 123.
+        torch.testing.assert_close(model.joint_q(changed, action), expected)
+        changed['drones'][..., 3] = 1. - obs['drones'][..., 3]
+        self.assertFalse(torch.allclose(model.joint_q(changed, action), expected))
 
     def test_variable_reset_samples_at_least_one_drone_per_target(self):
         world = PolygonExplorationWorld(self.variable_config)

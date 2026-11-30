@@ -34,7 +34,9 @@ def _initialize_evaluation(config, hidden, weights, device, absolute_positions):
     global _evaluation_model, _evaluation_config
     torch.set_num_threads(1)
     _evaluation_config = config
-    _evaluation_model = ExplorationPPOActorCritic(hidden, absolute_positions=absolute_positions)
+    from .peer_critic import critic_options
+    _evaluation_model = ExplorationPPOActorCritic(hidden, absolute_positions=absolute_positions,
+                                                  **critic_options(weights))
     _evaluation_model.load_state_dict({name: torch.from_numpy(value) for name, value in weights.items()})
     _evaluation_model.to(device).eval()
 
