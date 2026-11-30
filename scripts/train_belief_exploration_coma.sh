@@ -8,7 +8,7 @@ export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Usage: bash scripts/train_belief_exploration_coma.sh [agent_transitions] [new_output_directory]
 # Absolute-position exploration actor with joint-action Q and COMA advantages.
 exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
-  --mode belief --algorithm target_allocation --device cpu \
+  --mode belief --algorithm target_allocation --device "${DEVICE:-cuda}" \
   --config "${CONFIG:-configs/belief_exploration.json}" \
   --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_coma_entropy0001}" \
   --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \

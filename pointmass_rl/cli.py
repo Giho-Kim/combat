@@ -96,8 +96,6 @@ def train(args):
     if args.model_based_advantage and c.mode != 'known':
         raise ValueError('--model-based-advantage requires Target Allocation')
     if c.mode == 'belief':
-        if getattr(args, 'device', 'auto') == 'cuda' and not args.exploration_ppo:
-            raise ValueError('--device cuda supports known mode and --exploration-ppo')
         from .belief_training import command_train
         command_train(args, c)
         filename = 'exploration_ppo.pt' if args.exploration_ppo else 'belief_target_coma.pt'

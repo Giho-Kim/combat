@@ -19,7 +19,7 @@ from .belief_env import BeliefWorld
 from .gaussian_belief import GAUSSIAN_FEATURES
 from .belief_policy import BeliefActorCritic, choose_action, stack_observations, subset
 from .env import Config, final_mission_action
-from .final_mission_ppo import _td_lambda_returns
+from .final_mission_ppo import _td_lambda_returns, resolve_device
 
 
 GUARDED_EXPLORATION_RESOLVER = 'score_time_limit_revisit_guard'
@@ -254,8 +254,9 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
                  epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q'):
     q_losses=[]
     size=len(action)
+    device=action.device
     for _ in range(critic_epochs):
-        for ix in torch.randperm(size).split(width):
+        for ix in torch.randperm(size, device=device).split(width):
             loss=nn.functional.huber_loss(model.joint_q(subset(batch,ix),action[ix],detach_encoder=True),returns[ix],delta=10.)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -272,7 +273,7 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
             advantage=(advantage-chosen.mean())/(chosen.std(unbiased=False)+1e-5)
     actor_losses=[]
     for _ in range(epochs):
-        for ix in torch.randperm(size).split(width):
+        for ix in torch.randperm(size, device=device).split(width):
             obs=subset(batch,ix)
             decision=obs['decision']
             if not decision.any():
@@ -297,13 +298,14 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  epochs=4, critic_epochs=4, minibatch_size=32, learning_rate=5e-4,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
-                 coma_advantage='q', eval_revisit_guard=False):
+                 coma_advantage='q', eval_revisit_guard=False, device='cpu'):
     if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
         raise ValueError('Invalid optimization or evaluation settings')
     if coma_advantage not in ('q','sampled_return'):
         raise ValueError('Invalid COMA advantage')
+    device=resolve_device(device)
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     rng=np.random.default_rng(seed)
@@ -312,7 +314,8 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
         raise ValueError(f'Existing experiment: {out}; choose a new output directory')
     out.mkdir(parents=True,exist_ok=True)
     config.save(out/'config.json')
-    model=make_model(config)
+    model=make_model(config).to(device)
+    print(f'Training device: {device}', flush=True)
     target=deepcopy(model).requires_grad_(False)
     optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate,eps=1e-5)
     worlds=[make_world(config) for _ in range(n_envs)]
@@ -322,7 +325,7 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
     next_checkpoint=checkpoint_interval
     episode_rows,evaluation_rows,update_rows=[],[],[]
     best=(-float('inf'),-float('inf'))
-    metadata=dict(seed=seed,mode='belief',agent_transitions=0,
+    metadata=dict(seed=seed,mode='belief',device=str(device),agent_transitions=0,
                   training_distribution='world.reset(seed)',n_envs=n_envs,rollout_steps=rollout_steps,
                   epochs=epochs,critic_epochs=critic_epochs,minibatch_size=minibatch_size,
                   learning_rate=learning_rate,entropy_coef=entropy_coef,policy_clip=policy_clip,
@@ -351,11 +354,11 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
     while completed<total_steps:
         stored,actions,logps,probabilities,values,rewards,dones=[],[],[],[],[],[],[]
         for _ in range(rollout_steps):
-            batch=stack_observations(obs)
+            batch=stack_observations(obs, device=device)
             with torch.no_grad():
                 distribution=model.distribution(batch)
                 action=distribution.sample()
-                values.append(target.joint_q(batch,action).numpy())
+                values.append(target.joint_q(batch,action).cpu().numpy())
             stored.append(batch)
             actions.append(action)
             logps.append(distribution.log_prob(action).detach())
@@ -363,8 +366,11 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
             step_reward,step_done=[],[]
             active_count=int(batch['active'].sum())
             completed+=active_count
+            cpu_actions=action.cpu().numpy()
+            cpu_probabilities=probabilities[-1].cpu().numpy()
             for i,world in enumerate(worlds):
-                obs[i],reward,terminated,truncated,metrics=world.step(final_mission_action(action[i].numpy()),probabilities[-1][i].numpy())
+                obs[i],reward,terminated,truncated,metrics=world.step(
+                    final_mission_action(cpu_actions[i]),cpu_probabilities[i])
                 done=terminated or truncated
                 step_reward.append(reward)
                 step_done.append(done)
@@ -376,15 +382,15 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
             if completed>=total_steps:
                 break
         with torch.no_grad():
-            boundary=stack_observations(obs)
+            boundary=stack_observations(obs, device=device)
             boundary_action=model.distribution(boundary).sample()
-            boundary_q=target.joint_q(boundary,boundary_action).numpy()
+            boundary_q=target.joint_q(boundary,boundary_action).cpu().numpy()
         next_values=np.concatenate((np.asarray(values)[1:],boundary_q[None]),axis=0)
         returns=_td_lambda_returns(np.asarray(rewards,dtype=np.float32),next_values,
                                     np.asarray(dones,dtype=np.float32),config.discount_gamma,config.gae_lambda)
         batch={k:torch.cat([o[k] for o in stored]) for k in stored[0]}
         diagnostics=update_model(model,target,optimizer,batch,torch.cat(actions),torch.cat(logps),
-                                 torch.cat(probabilities),torch.from_numpy(returns.flatten()),
+                                 torch.cat(probabilities),torch.as_tensor(returns.flatten(), device=device),
                                  epochs,critic_epochs,minibatch_size,entropy_coef,policy_clip,coma_advantage)
         metadata['agent_transitions']=completed
         update_rows.append(dict(agent_transitions=completed,**diagnostics))
@@ -433,7 +439,8 @@ def command_train(args, config):
             eval_episodes=args.eval_episodes,eval_seed=args.eval_seed,coma_advantage=args.coma_advantage,
             checkpoint_interval=(getattr(args, 'exploration_checkpoint_interval', 500000)
                                  if config.belief_exploration_only else 100000),
-            eval_revisit_guard=getattr(args, 'eval_revisit_guard', False))
+            eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
+            device=getattr(args, 'device', 'auto'))
 
 
 def command_evaluate(args, config):
