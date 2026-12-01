@@ -158,6 +158,7 @@ def train(args):
             lookahead_credit=args.lookahead_credit,
             deadline_mask=args.deadline_mask,
             eval_deadline_mask=args.eval_deadline_mask,
+            env_workers=args.env_workers, eval_workers=args.eval_workers,
             eval_interval=args.eval_interval,eval_episodes=args.eval_episodes,eval_seed=args.eval_seed,
             best_path=out/'best.pt',latest_path=out/'latest.pt',checkpoint_dir=out,
             checkpoint_interval=args.checkpoint_interval,
@@ -284,13 +285,15 @@ def main():
     s.choices['train'].add_argument('--checkpoint-interval', type=int, default=500000,
         help='Target Allocation numbered checkpoint interval in agent transitions (default: 500000)')
     s.choices['train'].add_argument('--eval-workers', type=int, default=4,
-        help='Exploration PPO evaluation processes across resolver/episode pairs; 1 runs serially (default: 4)')
+        help='Evaluation worker processes across policy/episode pairs; 1 runs serially (default: 4)')
+    s.choices['train'].add_argument('--env-workers', type=int, default=1,
+        help='Allocation physics worker processes; GPU inference/updates stay centralized (default: 1)')
     s.choices['train'].add_argument('--eval-screen-episodes', type=int, default=0,
         help='Paired seeds for intermediate exploration PPO screening; 0 evaluates every checkpoint on the full suite')
     s.choices['train'].add_argument('--eval-revisit-guard', action='store_true',
         help='Evaluate exploration with the score resolver, entry time limit, and revisit guard')
-    s.choices['train'].add_argument('--target-coma-critic', '--target-critic', choices=('value','graph','temporal'), default='graph',
-        help='All-context state V (value), peer-attention Q (graph), or completion-time critic (temporal)')
+    s.choices['train'].add_argument('--target-coma-critic', '--target-critic', choices=('value','action_embedding','graph','temporal'), default='graph',
+        help='Team V (value), selected-pair embedding Q (action_embedding), legacy Q (graph), or completion-time critic (temporal)')
     s.choices['train'].add_argument('--target-coma-actor', choices=('attention',), default='attention',
         help='Target Allocation peer-attention actor')
     s.choices['train'].add_argument('--critic-epochs', type=int, default=None,
@@ -342,6 +345,8 @@ def main():
     if a.command == 'train':
         if a.eval_workers <= 0:
             p.error('--eval-workers must be positive')
+        if a.env_workers <= 0:
+            p.error('--env-workers must be positive')
         if a.eval_screen_episodes < 0:
             p.error('--eval-screen-episodes must be nonnegative')
         a.algorithm = 'target_allocation' if a.target_coma_critic == 'value' else 'target_coma'

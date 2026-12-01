@@ -110,9 +110,13 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
                 critic_query_width=24 if value else 25, critic_peer_width=7 if value else 8)
     if getattr(getattr(model, 'q_body', None), 'global_context', False):
         payload['training_settings'].update(critic='all_context_pair_query_team_V',
-            critic_attention='actor_rule_all_candidates_and_peer_candidate_relations',
+            critic_attention=('actor_rule_all_candidates_and_peer_candidate_relations'
+                if model.q_body.candidate_encoder is not None else
+                ('actor_rule_same_candidate_peers' if model.q_body.peer_encoder[0].in_features == 7
+                 else 'other_drones_all_candidate_relations_only')),
             critic_action_encoding='none', critic_query_width=24,
-            critic_candidate_token_width=19, critic_peer_token_width=24,
+            critic_candidate_token_width=19 if model.q_body.candidate_encoder is not None else 0,
+            critic_peer_token_width=model.q_body.peer_encoder[0].in_features,
             critic_team_input=('learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat'
                 if model.q_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
             critic_pooling='team_query_softmax_attention' if model.q_body.team_attention_pool else 'gated_sum',

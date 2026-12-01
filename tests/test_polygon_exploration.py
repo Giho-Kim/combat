@@ -54,7 +54,7 @@ class PolygonExplorationTests(unittest.TestCase):
         model = ExplorationPPOActorCritic(absolute_positions=True)
         self.assertFalse(model.q_body.action_conditioned)
         self.assertEqual(model.q_body.query_encoder[0].in_features, 24)
-        self.assertEqual(model.q_body.peer_encoder[0].in_features, 24)
+        self.assertEqual(model.q_body.peer_encoder[0].in_features, 7)
         value = model.state_value(obs)
         with self.assertRaises(ValueError):
             model.q_body(obs, torch.zeros_like(obs['previous_choice'][..., 0], dtype=torch.long))

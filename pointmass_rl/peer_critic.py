@@ -8,7 +8,8 @@ from .graph_critic import GraphQBody
 
 def critic_options(weights, prefix='q_body.'):
     """Infer saved topology, including checkpoints from before peer critics."""
-    if prefix+'candidate_encoder.0.weight' in weights:
+    if (prefix+'candidate_encoder.0.weight' in weights
+            or prefix+'peer_encoder.0.weight' in weights):
         return dict(critic_global_context=True, critic_team_attention_pool=prefix+'team_query' in weights,
                     critic_peer_attention=False, critic_time_concat=True,
                     critic_absolute_positions=True, critic_compact_drones=True, critic_compact_regions=True)
@@ -106,6 +107,9 @@ class PeerPolygonQBody(PeerTeamQBody):
 
 
 def allocation_critic_from_weights(weights, hidden, *, horizon=None, gamma=None):
+    if 'q_body.selected_embedding' in weights:
+        from .context_value import ContextActionQBody
+        return ContextActionQBody(hidden)
     options = critic_options(weights)
     if options['critic_peer_attention']:
         if horizon is not None:

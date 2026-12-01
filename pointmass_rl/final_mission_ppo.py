@@ -389,7 +389,8 @@ def checkpoint_payload(path):
         torch.serialization.add_safe_globals([TorchVersion])
         payload = torch.load(Path(path), map_location='cpu', weights_only=True)
     # Accept the historical serialized identifier without exposing it as a name.
-    if payload.get('architecture') == 'final_mission_target_coma_v' + str(15):
+    if payload.get('architecture') in ('final_mission_target_coma_v' + str(15),
+                                       'strike_target_coma_v' + str(15)):
         payload['architecture'] = 'target_allocation'
     return payload
 
@@ -410,6 +411,7 @@ def model_from_checkpoint(path, config, device='cpu'):
     options = critic_options(payload['state_dict'])
     options.pop('critic_compact_regions')
     options.pop('critic_global_context')
+    options.pop('critic_team_attention_pool', None)
     if payload['architecture']=='target_allocation_temporal':
         from .temporal_critic import TemporalActorCritic
         settings=payload.get('training_settings',{})
@@ -739,9 +741,14 @@ def _actor_event(world):
     finishing = world.agent_active & world.final_mission_participants.any(axis=0) & (world.agent_final_mission_progress >= world.c.service_steps_per_unit - 1)
     return bool(world.t == 0 or world.t == world.c.horizon - 1 or finishing.any())
 
-def train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512):
+def train_target_allocation(*args, env_workers=1, eval_workers=1, **kwargs):
+    from .allocation_parallel import AllocationParallelism
+    with AllocationParallelism(env_workers, eval_workers) as parallel:
+        return _train_target_allocation(*args, _parallel=parallel, **kwargs)
+
+
+def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, _parallel=None):
     from .env import World
-    from .final_mission_guidance import progress_potential, avoidable_switches
     from .final_mission_lookahead import counterfactual_credit
     device = resolve_device(device)
     torch.manual_seed(seed)
@@ -750,8 +757,8 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     rng = np.random.default_rng(seed)
     if coma_advantage not in ('q', 'sampled_return'):
         raise ValueError('coma_advantage must be q or sampled_return')
-    if target_coma_critic not in ('graph','temporal','value') or target_coma_actor != 'attention' or actor_target_distances:
-        raise ValueError('Target Allocation requires attention actor and value/graph/temporal critic')
+    if target_coma_critic not in ('graph','temporal','value','action_embedding') or target_coma_actor != 'attention' or actor_target_distances:
+        raise ValueError('Target Allocation requires attention actor and value/action_embedding/graph/temporal critic')
     if not 0 <= training_b12_probability <= 1:
         raise ValueError('training_b12_probability must be between zero and one')
     if training_b12_probability and (not _uses_balanced_thresholds(config)):
@@ -824,6 +831,13 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
             model = model_from_checkpoint(initial_checkpoint, config, device=device)
             if model.architecture != model_class.architecture:
                 raise ValueError('Checkpoint architecture does not match the requested policy')
+    if target_coma_critic == 'action_embedding':
+        from .context_value import ContextActionQBody
+        if initial_checkpoint is None:
+            model.q_body = ContextActionQBody(model.hidden)
+            model.target_q_body = deepcopy(model.q_body).requires_grad_(False)
+        elif not isinstance(model.q_body, ContextActionQBody):
+            raise ValueError('action_embedding continuation requires a matching Q checkpoint')
     model.to(device)
     if progress:
         print(f'Training device: {device}', flush=True)
@@ -831,6 +845,8 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     model.training_settings = dict(device=str(device), n_envs=n_envs, rollout_steps=rollout_steps, epochs=epochs, minibatch_size=minibatch_size, learning_rate=learning_rate, critic_learning_rate=learning_rate, adam_epsilon=1e-05, hidden=64, initial_checkpoint=str(initial_checkpoint) if initial_checkpoint is not None else None, optimizer_reinitialized=initial_checkpoint is not None, actor_target_distances=actor_target_distances, training_b12_probability=training_b12_probability, activation='relu', feature_normalization=True, orthogonal=True, actor_gain=0.01, value_normalization=True, huber_delta=10.0, value_clipping=0.2, policy_clipping=policy_clip, entropy_coef=entropy_coef, policy_temperature=policy_temperature, target_type_encoding='one_hot', actor_sample_mode=actor_samples, actor_minibatches='decision_rows_only' if actor_decision_minibatches else 'all_rollout_rows', guided_training=guided_training, lookahead_credit=lookahead_credit, deadline_mask=deadline_mask, lookahead_credit_description='auxiliary_counterfactual_assignment_completion_score_forecast' if lookahead_credit else None, progress_shaping_scale=1.0 if guided_training else 0.0, switch_cost=0.02 if guided_training else 0.0, training_reward='target_value_type3_1_type2_2_type1_5', success_bonus=0.0, completion_score_reward_rate=PROGRESS_REWARD_RATE, value_loss_coef=1.0, max_grad_norm=5.0, recurrent=False, gamma=config.discount_gamma, gae_lambda=config.gae_lambda, finite_horizon_terminal=True, rollout_execution='synchronous_batched', decision_interval=config.decision_interval, commit_target=config.commit_target, training_distribution='B12_mixture_with_uniform_B_distance_25_58' if training_b12_probability else 'uniform_B_5_8_9_11_12_distance_25_58' if evaluation_task_for_episode(config, 0) is not None else 'uniform_agent_target_counts_random_majority_F1_iid_types' if config.randomize_counts and config.randomize_target_composition else 'random', selection_allocation='direct_joint_action_no_rejection_or_reselection')
     model.training_settings.update(failure_replay_probability=failure_replay_probability,failure_pool_size=failure_pool_size,curriculum='oracle_gap_prioritized_initial_layouts' if curriculum else None)
     model.training_settings['evaluation_allocation'] = 'actor_score_priority_rejection_reselection'
+    model.training_settings.update(env_workers=_parallel.env_workers, eval_workers=_parallel.eval_workers,
+        rollout_execution='process_parallel_physics_central_batched_inference' if _parallel.env_workers > 1 else 'synchronous_batched')
     model.training_settings['evaluation_modes'] = ['no_resolver', 'resolver']
     model.training_settings['eval_deadline_mask'] = eval_deadline_mask
     model.training_settings['best_evaluation_mode'] = 'resolver'
@@ -877,12 +893,24 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
     if target_coma_critic == 'value':
         model.training_settings.update(algorithm='ppo', critic='all_context_pair_query_team_V',
             actor_advantage='GAE_with_state_value', critic_action_encoding='none',
-            critic_attention='actor_rule_all_candidates_and_peer_candidate_relations',
-            critic_query_width=14, critic_candidate_token_width=9, critic_peer_token_width=14,
+            critic_attention=('actor_rule_all_candidates_and_peer_candidate_relations'
+                if critic_body.candidate_encoder is not None else
+                ('actor_rule_same_candidate_peers' if critic_body.peer_encoder[0].in_features == 7
+                 else 'other_drones_all_candidate_relations_only')),
+            critic_query_width=14,
+            critic_candidate_token_width=9 if critic_body.candidate_encoder is not None else 0,
+            critic_peer_token_width=critic_body.peer_encoder[0].in_features,
             critic_team_input=('learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat'
                 if critic_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
             critic_pooling='team_query_softmax_attention' if critic_body.team_attention_pool else 'gated_sum',
             critic_pool_queries=1 if critic_body.team_attention_pool else 0)
+    if target_coma_critic == 'action_embedding':
+        model.training_settings.update(critic='actor_shaped_pair_action_embedding_team_Q_with_target_Q',
+            critic_attention='actor_rule_same_candidate_peers', critic_query_width=14, critic_peer_width=7,
+            critic_action_encoding='add_shared_learned_vector_to_currently_selected_pairs_only_before_pooling',
+            critic_team_input='learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat',
+            critic_pooling='team_query_softmax_attention', critic_pool_queries=1,
+            critic_action_embedding_width=model.hidden, critic_type_self_attention=False)
     if target_coma_critic=='temporal':
         model.training_settings.update(critic='target_completion_time_distribution',temporal_horizon=config.horizon,temporal_gamma=config.discount_gamma,q_target='observed_completion_paths_with_censoring',temporal_work_units_cap=2,critic_team_input='sum_expected_target_rewards_before_deadline',critic_loss='completion_path_negative_log_likelihood',huber_delta=None)
     optimizers = _optimizers(model, learning_rate)
@@ -899,11 +927,19 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
         if latest_path is not None:
             save_checkpoint(latest_path, model, {'agent_transitions': agent_transitions, 'seed': seed})
         from .policies import NearestTargetPolicy, RandomPolicy, TypePriorityPolicy
-        if baseline_evaluations is None:
-            baseline_evaluations = {'random': evaluate_baseline(RandomPolicy, config, eval_episodes, eval_seed), 'nearest': evaluate_baseline(NearestTargetPolicy, config, eval_episodes, eval_seed), 'type_priority': evaluate_baseline(TypePriorityPolicy, config, eval_episodes, eval_seed)}
-        evaluations = dict(baseline_evaluations)
-        for (mode, enabled) in (('no_resolver', False), ('resolver', True)):
-            evaluations[f'{algorithm}_{mode}'] = evaluate_model(model, config, eval_episodes, eval_seed, resolver=enabled, deadline_mask=True if enabled and eval_deadline_mask else None)
+        if _parallel.eval_workers > 1:
+            results = _parallel.evaluate(model, config, eval_episodes, eval_seed,
+                                         baseline_evaluations is None, eval_deadline_mask)
+            if baseline_evaluations is None:
+                baseline_evaluations = {name: results[name] for name in ('random', 'nearest', 'type_priority')}
+            evaluations = dict(baseline_evaluations)
+            evaluations.update({f'{algorithm}_{mode}': results[mode] for mode in ('no_resolver', 'resolver')})
+        else:
+            if baseline_evaluations is None:
+                baseline_evaluations = {'random': evaluate_baseline(RandomPolicy, config, eval_episodes, eval_seed), 'nearest': evaluate_baseline(NearestTargetPolicy, config, eval_episodes, eval_seed), 'type_priority': evaluate_baseline(TypePriorityPolicy, config, eval_episodes, eval_seed)}
+            evaluations = dict(baseline_evaluations)
+            for (mode, enabled) in (('no_resolver', False), ('resolver', True)):
+                evaluations[f'{algorithm}_{mode}'] = evaluate_model(model, config, eval_episodes, eval_seed, resolver=enabled, deadline_mask=True if enabled and eval_deadline_mask else None)
         task_evaluation = evaluations[f'{algorithm}_resolver']
         policy_success = task_evaluation['mission_success']
         policy_return = task_evaluation['team_return']
@@ -972,18 +1008,15 @@ def train_target_allocation(config, total_agent_transitions, seed=7, rollout_ste
             active_before = np.stack([world.agent_active.copy() for world in worlds])
             (step_rewards, step_dones, completed_episodes) = ([], [], [])
             progress_step=[]
-            for (env_index, world) in enumerate(worlds):
-                potential = progress_potential(world) if guided_training else 0.0
-                switches = avoidable_switches(world, action['target'][env_index]) if guided_training else 0
-                work_units_before=world.target_work_units.copy() if target_coma_critic=='temporal' else None
-                (_, reward, terminated, truncated, metrics) = world.step(final_mission_action(action['target'][env_index]))
-                if work_units_before is not None:progress_step.append(work_units_before-world.target_work_units)
-                shaping = config.discount_gamma * progress_potential(world) - potential if guided_training else 0.0
-                step_rewards.append(float(np.sum(reward)) + shaping - 0.02 * switches)
+            stepped = _parallel.step(worlds, action['target'], guided_training, target_coma_critic=='temporal')
+            worlds = [row[0] for row in stepped]
+            for world, reward, done, metrics, shaping, switches, work_progress in stepped:
+                if work_progress is not None:progress_step.append(work_progress)
+                step_rewards.append(reward)
                 shaping_total += shaping
                 switch_total += switches
-                step_dones.append(terminated or truncated)
-                if terminated or truncated:
+                step_dones.append(done)
+                if done:
                     completed_episodes.append((world, metrics))
             with torch.no_grad():
                 next_state = np.stack([_model_critic_state(model, world, schedule) for (world, schedule) in zip(worlds, schedules)])

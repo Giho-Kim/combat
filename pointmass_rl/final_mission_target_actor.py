@@ -292,6 +292,11 @@ class RelationalCriticBase(AssignmentCriticBase):
         batch = state.shape[0]
         if action_probabilities.shape != (batch, n, t):
             raise ValueError('action_probabilities must match runtime drone/target counts')
+        if hasattr(self.q_body, 'counterfactual_q_values'):
+            q = self.q_body.counterfactual_q_values(state, joint_action, self.q_head)
+            actual = q.gather(-1, joint_action.unsqueeze(-1)).squeeze(-1)
+            outcome = actual if sampled_returns is None else sampled_returns[:, None]
+            return outcome - (action_probabilities*q).sum(-1)
         alternatives = joint_action[:, None, None, :].expand(batch, n, t, n).clone()
         agent = torch.arange(n, device=state.device)
         action = torch.arange(t, device=state.device)
