@@ -347,11 +347,11 @@ class TargetAllocationActorCritic(RelationalCriticBase):
         previous = obs[..., start:start + n * t].reshape(*obs.shape[:-1], t, n)
         velocity = obs[..., -2 * n:].reshape(*obs.shape[:-1], n, 2)
         alive = drones[..., 2] > .5
-        exists = targets[..., 2:5].sum(-1) > .5
-        targets = torch.where(exists.unsqueeze(-1), targets, torch.zeros_like(targets))
+        valid_target = (targets[..., 2:5].sum(-1) > .5) & (targets[..., 5] > 0)
+        targets = torch.where(valid_target.unsqueeze(-1), targets, torch.zeros_like(targets))
         drones = torch.where(alive.unsqueeze(-1), drones, torch.zeros_like(drones))
         velocity = torch.where(alive.unsqueeze(-1), velocity, torch.zeros_like(velocity))
-        intent_mask = alive.unsqueeze(-2) & exists.unsqueeze(-1)
+        intent_mask = alive.unsqueeze(-2) & valid_target.unsqueeze(-1)
         probability = torch.where(intent_mask, probability, torch.zeros_like(probability))
         previous = torch.where(intent_mask, previous, torch.zeros_like(previous))
         own_probability = (probability * identity.unsqueeze(-2)).sum(-1, keepdim=True)
@@ -366,7 +366,7 @@ class TargetAllocationActorCritic(RelationalCriticBase):
             peers = physical.unsqueeze(-3).expand(*obs.shape[:-1], t, n, 5)
             peers = torch.cat((peers, previous.unsqueeze(-1), probability.unsqueeze(-1)), -1)
             mask = intent_mask & (identity < .5).unsqueeze(-2)
-            return self.actor_body(query, peers, mask)
+            return self.actor_body(query, peers, mask).masked_fill(~valid_target.unsqueeze(-1), 0)
 
         idle = drones[..., 2:3] * (1 - drones[..., 3:4])
         own = (torch.cat((drones[..., 2:3], idle, velocity), -1) * identity.unsqueeze(-1)).sum(-2)
@@ -377,7 +377,7 @@ class TargetAllocationActorCritic(RelationalCriticBase):
             *obs.shape[:-1], t, n, 5)
         peer = torch.cat((peer, probability.unsqueeze(-1), previous.unsqueeze(-1)), -1)
         mask = intent_mask & (identity < .5).unsqueeze(-2)
-        return self.actor_body(query, peer, mask)
+        return self.actor_body(query, peer, mask).masked_fill(~valid_target.unsqueeze(-1), 0)
 
 
 class TargetAllocationValueActorCritic(TargetScoringBase):

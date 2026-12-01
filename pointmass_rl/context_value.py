@@ -125,7 +125,7 @@ class ContextValueBody(nn.Module):
         velocity = state[..., -2*n:].reshape(*state.shape[:-1], n, 2)
         return (torch.cat((drones[..., :2], velocity, drones[..., 3:4]), -1),
             candidates, state[..., :1], probability, previous, drones[..., 2] > .5,
-            candidates[..., 2:5].sum(-1) > .5)
+            (candidates[..., 2:5].sum(-1) > .5) & (candidates[..., 5] > 0))
 
     def forward(self, state, *, n_agents):
         return self.context_features(*self.state_inputs(state, n_agents))

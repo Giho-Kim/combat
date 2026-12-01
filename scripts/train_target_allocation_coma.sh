@@ -19,7 +19,7 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --steps "$steps" --out "$out" --seed "${SEED:-7}" \
   --gamma 1.0 --gae-lambda 0.97 --n-envs "${N_ENVS:-32}" --rollout-steps "${ROLLOUT_STEPS:-200}" \
   --env-workers "${ENV_WORKERS:-8}" --eval-workers "${EVAL_WORKERS:-8}" \
-  --epochs "${EPOCHS:-10}" --critic-epochs "${CRITIC_EPOCHS:-10}" \
+  --epochs "${EPOCHS:-5}" --critic-epochs "${CRITIC_EPOCHS:-10}" \
   --minibatch-size "${MINIBATCH_SIZE:-256}" --critic-minibatch-size "${CRITIC_MINIBATCH_SIZE:-256}" \
   --coma-advantage q --entropy-coef "${ENTROPY_COEF:-0.001}" \
   --actor-samples all --actor-decision-minibatches --decision-interval 1 \
