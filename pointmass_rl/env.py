@@ -150,8 +150,11 @@ class Config:
             raise ValueError('belief_gaussian_min_sigma must be finite and positive')
         if self.belief_representation == 'gaussian_uniform' and not self.belief_soft_detection:
             raise ValueError('Gaussian belief requires the smooth detection model')
-        if self.formation_layout not in ('legacy', 'configured'):
-            raise ValueError('formation_layout must be legacy or configured')
+        if self.formation_layout not in ('legacy', 'configured', 'edge_semicircle_random_drones'):
+            raise ValueError('Unknown formation_layout')
+        if self.formation_layout == 'edge_semicircle_random_drones':
+            if self.mode != 'known' or 2*self.belief_search_margin >= self.size:
+                raise ValueError('Random-drone semicircle layout requires known mode and nonempty spawn support')
         if type(self.belief_grid) is not int or not 1 <= self.belief_grid <= 8:
             raise ValueError('belief_grid must be an integer in 1..8')
         if type(self.belief_subcells) is not int or self.belief_subcells < 2:
@@ -286,6 +289,9 @@ class World:
         raise RuntimeError("Could not place entity; relax map constraints")
 
     def _valid_spawn(self, point, min_base_distance):
+        if self.c.formation_layout == 'edge_semicircle_random_drones':
+            margin = self.c.belief_search_margin
+            return bool(np.all(point >= margin) and np.all(point <= self.c.size-margin))
         if np.any(point < 0.2) or np.any(point > self.c.size - 0.2):
             return False
         if np.linalg.norm(point - self.base) < min_base_distance:
@@ -305,6 +311,10 @@ class World:
 
     def _sample_formation_center(self, formation, centers, evaluation_task, success_threshold, balanced_five_target_case):
         c = self.c
+        if c.formation_layout == 'edge_semicircle_random_drones':
+            from .formation_spawns import sample_semicircle_center
+            return sample_semicircle_center(self.rng, c, self.formation_spawn_anchor,
+                                            self._spawn_inward, formation)
         center = None
         if formation == 0:
             if evaluation_task == EVALUATION_TASKS[1]:
@@ -338,6 +348,10 @@ class World:
         return center
 
     def _sample_start_center(self):
+        if self.c.formation_layout == 'edge_semicircle_random_drones':
+            from .formation_spawns import sample_edge_anchor
+            anchor, self._spawn_inward = sample_edge_anchor(self.rng, self.c)
+            return anchor
         return self._sample_point(self.c.min_spawn_distance + self.c.friendly_formation_radius)
 
     def reset(self, seed=None, success_threshold=None, evaluation_task=None):
@@ -388,8 +402,13 @@ class World:
 
         self.agent_start_center = self._sample_start_center()
         self.pos = np.tile(self.base, (self.n, 1))
-        for i in np.flatnonzero(self.agent_active):
-            self.pos[i] = self._sample_cluster_member(self.agent_start_center, c.friendly_formation_radius)
+        if c.formation_layout == 'edge_semicircle_random_drones':
+            self.formation_spawn_anchor = self.agent_start_center.copy()
+            self.pos[self.agent_active] = self.rng.uniform(0., c.size, (actual_agents, 2))
+            self.agent_start_center = self.pos[self.agent_active].mean(axis=0)
+        else:
+            for i in np.flatnonzero(self.agent_active):
+                self.pos[i] = self._sample_cluster_member(self.agent_start_center, c.friendly_formation_radius)
         self.vel = np.zeros((self.n, 2))
         self.heading = self.rng.uniform(-np.pi, np.pi, self.n)
         self.targets = np.full((c.n_targets, 2), np.nan)

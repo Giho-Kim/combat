@@ -14,7 +14,7 @@ if [[ -e "$out/config.json" ]]; then
 fi
 exec "${PYTHON_BIN:-python}" -m pointmass_rl train \
   --device "${DEVICE:-cuda}" --mode known --algorithm target_allocation \
-  --config "${CONFIG:-configs/target_allocation_variable.json}" --target-critic value \
+  --config "${CONFIG:-configs/target_allocation_semicircle_random_drones.json}" --target-critic value \
   --steps "$steps" --out "$out" --seed "${SEED:-7}" \
   --gamma 1.0 --gae-lambda 0.97 --n-envs "${N_ENVS:-32}" --rollout-steps "${ROLLOUT_STEPS:-200}" \
   --env-workers "${ENV_WORKERS:-8}" --eval-workers "${EVAL_WORKERS:-8}" \

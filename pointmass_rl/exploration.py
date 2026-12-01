@@ -14,6 +14,7 @@ from .belief_env import BeliefWorld, _BeliefLayoutWorld
 from .belief_policy import BeliefActorCritic
 from .env import split_final_mission_action, target_remaining_value
 from .gaussian_belief import GAUSSIAN_FEATURES
+from .formation_spawns import sample_edge_anchor, sample_semicircle_center
 from .graph_critic import GraphQBody
 from .navigation import DubinsPath, rectangle_entry_distance
 
@@ -26,36 +27,13 @@ class _ExplorationLayoutWorld(_BeliefLayoutWorld):
         return self._count(max(self.c.min_agents, actual_targets), self.c.n_agents)
 
     def _sample_start_center(self):
-        c = self.c
-        margin = c.belief_search_margin + c.friendly_formation_radius
-        lo, hi = c.belief_search_margin, c.size-c.belief_search_margin
-        corners = np.array([[lo, lo], [lo, hi], [hi, lo], [hi, hi]])
-        for _ in range(4000):
-            side = int(self.rng.integers(4))
-            point = self.rng.uniform(margin, c.size-margin, 2)
-            axis, upper = divmod(side, 2)
-            point[axis] = c.size-margin if upper else margin
-            if np.linalg.norm(corners-point, axis=1).max() > 80.:
-                break
-        else:
-            raise RuntimeError('Search area cannot accommodate the 8 km spawn radius')
-        self._spawn_inward = np.zeros(2)
-        self._spawn_inward[axis] = -1 if upper else 1
+        point, self._spawn_inward = sample_edge_anchor(self.rng, self.c)
         return point
 
     def _sample_formation_center(self, formation, centers, evaluation_task, success_threshold,
                                  balanced_five_target_case):
-        radius = 80. if formation == 0 else 40.  # Ten map units per kilometre.
-        forward = self._spawn_inward
-        lateral = np.array([-forward[1], forward[0]])
-        margin = self.c.belief_search_margin
-        for _ in range(4000):
-            angle = self.rng.uniform(-np.pi/2, np.pi/2)
-            point = self.agent_start_center + radius*(
-                np.cos(angle)*forward + np.sin(angle)*lateral)
-            if np.all(point >= margin) and np.all(point <= self.c.size-margin):
-                return point
-        raise RuntimeError('Semicircle does not intersect the search area for this start')
+        return sample_semicircle_center(self.rng, self.c, self.agent_start_center,
+                                        self._spawn_inward, formation)
 
     def _valid_spawn(self, point, min_base_distance):
         margin = self.c.belief_search_margin
