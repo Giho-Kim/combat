@@ -740,10 +740,21 @@ def _training_team_reward(world, previous_work_units, previous_score):
     value_per_work_units = np.select([world.target_type == 1, world.target_type == 2, world.target_type == 3], [2.5, 2.0, 1.0], default=0.0)
     return float(PROGRESS_REWARD_RATE * np.dot(work_units_lost, value_per_work_units))
 
-def _actor_event(world):
-    """Select pre-action states using only information already observed."""
-    finishing = world.agent_active & world.final_mission_participants.any(axis=0) & (world.agent_final_mission_progress >= world.c.service_steps_per_unit - 1)
-    return bool(world.t == 0 or world.t == world.c.horizon - 1 or finishing.any())
+def _actor_event_state(world):
+    return (world.agent_active.copy(),
+            (world.agent_active & world.final_mission_participants.any(axis=0)).copy(),
+            world.target_work_units.copy())
+
+def _actor_event(world, previous=None):
+    """Keep initial states and states after observed service starts/completions."""
+    if world.t == 0:
+        return True
+    if previous is None:
+        return False
+    active, busy, work = _actor_event_state(world)
+    old_active, old_busy, old_work = previous
+    return bool((busy & ~old_busy).any() or (old_active & ~active).any()
+                or (work < old_work).any())
 
 def train_target_allocation(*args, env_workers=1, eval_workers=1, **kwargs):
     from .allocation_parallel import AllocationParallelism
@@ -985,6 +996,7 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
                 writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader();writer.writerows(evaluation_rows)
     if next_eval is not None and start_transitions == 0:
         run_evaluation(0)
+    previous_actor_states = [None] * n_envs
     while completed < end_transitions:
         steps = min(rollout_steps, max(1, int(np.ceil((end_transitions - completed) / (config.n_agents * n_envs)))))
         (observations, states, targets, logps, action_masks, values) = ([] for _ in range(6))
@@ -995,7 +1007,9 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
         (shaping_total, switch_total) = (0.0, 0)
         collected = 0
         for _ in range(steps):
-            event_mask = np.array([_actor_event(world) for world in worlds])
+            event_mask = np.array([_actor_event(world, previous)
+                                   for world, previous in zip(worlds, previous_actor_states)])
+            previous_actor_states = [_actor_event_state(world) for world in worlds]
             state = np.stack([_model_critic_state(model, world, schedule) for (world, schedule) in zip(worlds, schedules)])
             with torch.no_grad():
                 (action, traces) = allocated_actions(model, worlds, schedules)

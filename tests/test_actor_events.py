@@ -4,25 +4,31 @@ from unittest.mock import patch
 import torch
 
 from pointmass_rl.env import Config, World
-from pointmass_rl.final_mission_ppo import _actor_event, train_target_allocation, _ppo_update
+from pointmass_rl.final_mission_ppo import _actor_event, _actor_event_state, train_target_allocation, _ppo_update
 
 
 class ActorEventTests(unittest.TestCase):
-    def test_pre_completion_start_and_final_states(self):
+    def test_initial_and_observed_service_events(self):
         world = World(Config(n_agents=5, min_agents=5))
         world.reset(7)
         self.assertTrue(_actor_event(world))
+        previous = _actor_event_state(world)
         world.t = 2
-        self.assertFalse(_actor_event(world))
+        self.assertFalse(_actor_event(world, previous))
         world.final_mission_participants[0, 0] = True
-        world.agent_final_mission_progress[0] = world.c.service_steps_per_unit - 2
-        self.assertFalse(_actor_event(world))
-        world.agent_final_mission_progress[0] += 1
-        self.assertTrue(_actor_event(world))
+        self.assertTrue(_actor_event(world, previous))
+        previous = _actor_event_state(world)
+        world.agent_final_mission_progress[0] = world.c.service_steps_per_unit - 1
+        self.assertFalse(_actor_event(world, previous))
         world.agent_active[0] = False
-        self.assertFalse(_actor_event(world))
+        world.final_mission_participants[0, 0] = False
+        world.target_work_units[0] -= 1
+        self.assertTrue(_actor_event(world, previous))
+        previous = _actor_event_state(world)
         world.t = world.c.horizon - 1
-        self.assertTrue(_actor_event(world))
+        self.assertFalse(_actor_event(world, previous))
+        world.t = 0  # Reset always counts even if the old episode had no event.
+        self.assertTrue(_actor_event(world, previous))
 
     def test_filter_preserves_rollout_returns_and_critic(self):
         config = Config(n_agents=3, min_agents=3, n_targets=2, min_targets=2,

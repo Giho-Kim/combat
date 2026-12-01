@@ -322,7 +322,7 @@ def main():
     s.choices['train'].add_argument('--guided-training', action='store_true',
         help='Train with value/deadline-aware potential shaping and a .02 reassignment cost; no pretraining')
     s.choices['train'].add_argument('--actor-samples', choices=('all', 'events'), default='all',
-        help='Actor loss samples: every decision, or start/pre-final_mission-completion/final transitions; decisions and GAE stay per-step')
+        help='Actor loss samples: every decision, or initial states and states after service starts/completions; decisions and returns stay per-step')
     s.choices['train'].add_argument('--actor-decision-minibatches', action='store_true',
         help='Build allocation actor minibatches from decision rows only; keep critic data unchanged')
     s.choices['train'].add_argument('--epochs', type=int, default=10,
