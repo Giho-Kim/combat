@@ -152,6 +152,7 @@ def train(args):
             c,args.steps,args.seed,args.rollout_steps,epochs=args.epochs,progress=True,
             learning_rate=args.learning_rate, minibatch_size=args.minibatch_size,
             actor_learning_rate=args.actor_learning_rate,
+            target_kl=args.target_kl,
             entropy_coef=args.entropy_coef, policy_clip=args.policy_clip,
             policy_temperature=args.policy_temperature,
             actor_samples=args.actor_samples,
@@ -279,6 +280,8 @@ def main():
     s.choices['train'].add_argument('--learning-rate', type=float, default=5e-4)
     s.choices['train'].add_argument('--actor-learning-rate', type=float, default=None,
         help='Per-step Target Allocation actor learning rate; critic keeps --learning-rate (default: same rate)')
+    s.choices['train'].add_argument('--target-kl', type=float, default=None,
+        help='Per-step Target Allocation: stop remaining actor updates when minibatch approximate KL exceeds this value (default: disabled)')
     s.choices['train'].add_argument('--minibatch-size', type=int, default=None)
     s.choices['train'].add_argument('--entropy-coef', type=float, default=.01)
     s.choices['train'].add_argument('--gamma', type=float, default=None)

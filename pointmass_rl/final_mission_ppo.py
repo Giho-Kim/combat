@@ -602,6 +602,7 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
     settings = getattr(model, 'training_settings', {})
     policy_clip = settings.get('policy_clipping', 0.2)
     entropy_coef = settings.get('entropy_coef', 0.01)
+    target_kl = settings.get('target_kl')
     advantage = _scale_actor_advantage(batch['advantage'], batch['decision'])
     batch_size = len(batch['obs'])
     actor_minibatch_size = minibatch_size or batch_size
@@ -611,9 +612,12 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
     else:
         actor_indices = torch.arange(batch_size, device=batch['obs'].device)
     records = []
+    actor_stopped, stop_kl, actor_updates = False, 0.0, 0
     for _ in range(epochs):
         order = actor_indices[torch.randperm(len(actor_indices), device=actor_indices.device)]
         for start in range(0, len(order), actor_minibatch_size):
+            if actor_stopped:
+                break
             indices = order[start:start + actor_minibatch_size]
             sample = {key: batch[key][indices] for key in ('obs', 'target', 'logp', 'action_mask', 'decision', 'active')}
             decision = sample['decision']
@@ -624,6 +628,10 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
                 (logp, entropy) = model.evaluate_actions(sample['obs'], sample['target'], sample['action_mask'])
                 log_ratio = logp - sample['logp']
                 ratio = log_ratio.exp()
+                approx_kl = (ratio - 1 - log_ratio)[decision].mean().detach().item()
+                if target_kl is not None and (not np.isfinite(approx_kl) or approx_kl > target_kl):
+                    actor_stopped, stop_kl = True, approx_kl
+                    break
                 surrogate = torch.minimum(ratio * advantage[indices], ratio.clamp(1 - policy_clip, 1 + policy_clip) * advantage[indices])
                 actor_loss = -surrogate[decision].mean()
                 actor_entropy = entropy[decision].mean()
@@ -631,7 +639,8 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
                 (actor_loss - entropy_coef * actor_entropy).backward()
                 actor_grad = nn.utils.clip_grad_norm_(list(model.actor_body.parameters()) + list(model.target_head.parameters()), 5.0)
                 actor_optimizer.step()
-                metrics.update(policy_loss=actor_loss.item(), entropy=actor_entropy.item(), approx_kl=(ratio - 1 - log_ratio)[decision].mean().item(), clip_fraction=((ratio - 1).abs() > policy_clip)[decision].float().mean().item(), actor_grad_norm=float(actor_grad))
+                actor_updates += 1
+                metrics.update(policy_loss=actor_loss.item(), entropy=actor_entropy.item(), approx_kl=approx_kl, clip_fraction=((ratio - 1).abs() > policy_clip)[decision].float().mean().item(), actor_grad_norm=float(actor_grad))
             if decision.any():
                 records.append(metrics)
         critic_batch_size = len(batch['state'])
@@ -654,7 +663,11 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
             record = dict(value_loss=value_loss.item(), critic_grad_norm=float(critic_grad))
             records.append(record)
     keys = ('policy_loss', 'entropy', 'approx_kl', 'clip_fraction', 'actor_grad_norm', 'value_loss', 'q_loss', 'critic_grad_norm')
-    return {key: float(np.mean([row[key] for row in records if key in row])) if any((key in row for row in records)) else 0.0 for key in keys}
+    result = {key: float(np.mean([row[key] for row in records if key in row])) if any((key in row for row in records)) else 0.0 for key in keys}
+    if target_kl is not None:
+        result.update(target_kl=target_kl, actor_early_stopped=int(actor_stopped),
+                      actor_stop_kl=stop_kl, actor_optimizer_steps=actor_updates)
+    return result
 
 def _summarize(rows):
     keys = ('team_return', 'discounted_team_return', 'mission_success', 'score', 'baseline_score', 'completion_fraction', 'score_auc', 'steps')
@@ -765,7 +778,7 @@ def train_target_allocation(*args, env_workers=1, eval_workers=1, **kwargs):
         return _train_target_allocation(*args, _parallel=parallel, **kwargs)
 
 
-def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, actor_learning_rate=None, _parallel=None):
+def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, actor_learning_rate=None, target_kl=None, _parallel=None):
     from .env import World
     from .final_mission_lookahead import counterfactual_credit
     device = resolve_device(device)
@@ -789,6 +802,8 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
         raise ValueError('deadline_mask requires stationary targets')
     if any((value is not None and value <= 0 for value in (critic_epochs, critic_minibatch_size))):
         raise ValueError('Critic training sizes must be positive')
+    if target_kl is not None and (not np.isfinite(target_kl) or target_kl <= 0):
+        raise ValueError('target_kl must be finite and positive')
     if actor_samples not in ('all', 'events'):
         raise ValueError('actor_samples must be all or events')
     if guided_training and actor_samples != 'all':
@@ -934,6 +949,7 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
         model.training_settings.update(critic='target_completion_time_distribution',temporal_horizon=config.horizon,temporal_gamma=config.discount_gamma,q_target='observed_completion_paths_with_censoring',temporal_work_units_cap=2,critic_team_input='sum_expected_target_rewards_before_deadline',critic_loss='completion_path_negative_log_likelihood',huber_delta=None)
     optimizers = _optimizers(model, learning_rate, actor_learning_rate)
     model.training_settings['actor_learning_rate'] = optimizers[0].param_groups[0]['lr']
+    model.training_settings['target_kl'] = target_kl
     (completed, episode_rows, evaluation_rows) = (start_transitions, [], [])
     end_transitions = start_transitions + total_agent_transitions
     best_key = previous_best_key if previous_best_key is not None else (-float('inf'), -float('inf'))
