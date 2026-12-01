@@ -151,6 +151,7 @@ def train(args):
         model,episodes,evaluations,actual=train_target_allocation(
             c,args.steps,args.seed,args.rollout_steps,epochs=args.epochs,progress=True,
             learning_rate=args.learning_rate, minibatch_size=args.minibatch_size,
+            actor_learning_rate=args.actor_learning_rate,
             entropy_coef=args.entropy_coef, policy_clip=args.policy_clip,
             policy_temperature=args.policy_temperature,
             actor_samples=args.actor_samples,
@@ -276,6 +277,8 @@ def main():
         help='Enable/disable region lawnmower sweeps in belief evaluation; Dubins movement stays enabled (default: config)')
     s.choices['train'].add_argument('--algorithm', choices=('target_allocation', 'target_coma'), default='target_allocation')
     s.choices['train'].add_argument('--learning-rate', type=float, default=5e-4)
+    s.choices['train'].add_argument('--actor-learning-rate', type=float, default=None,
+        help='Per-step Target Allocation actor learning rate; critic keeps --learning-rate (default: same rate)')
     s.choices['train'].add_argument('--minibatch-size', type=int, default=None)
     s.choices['train'].add_argument('--entropy-coef', type=float, default=.01)
     s.choices['train'].add_argument('--gamma', type=float, default=None)

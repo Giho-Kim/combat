@@ -589,10 +589,13 @@ def _coma_update(model, optimizers, batch, probabilities, epochs, minibatch_size
         metrics['completion_full_horizon_fraction']=float((batch['temporal_observed'].sum(-1)>=remaining).float().mean())
     return metrics
 
-def _optimizers(model, learning_rate=0.0005):
+def _optimizers(model, learning_rate=0.0005, actor_learning_rate=None):
+    actor_rate = learning_rate if actor_learning_rate is None else actor_learning_rate
+    if any(not np.isfinite(rate) or rate <= 0 for rate in (actor_rate, learning_rate)):
+        raise ValueError('Actor and critic learning rates must be finite and positive')
     actor = list(model.actor_body.parameters()) + list(model.target_head.parameters())
     critic = _critic_parameters(model)
-    return (torch.optim.Adam(actor, lr=learning_rate, eps=1e-05), torch.optim.Adam(critic, lr=learning_rate, eps=1e-05))
+    return (torch.optim.Adam(actor, lr=actor_rate, eps=1e-05), torch.optim.Adam(critic, lr=learning_rate, eps=1e-05))
 
 def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
     (actor_optimizer, critic_optimizer) = optimizers
@@ -762,7 +765,7 @@ def train_target_allocation(*args, env_workers=1, eval_workers=1, **kwargs):
         return _train_target_allocation(*args, _parallel=parallel, **kwargs)
 
 
-def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, _parallel=None):
+def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, actor_learning_rate=None, _parallel=None):
     from .env import World
     from .final_mission_lookahead import counterfactual_credit
     device = resolve_device(device)
@@ -929,7 +932,8 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
             critic_action_embedding_width=model.hidden, critic_type_self_attention=False)
     if target_coma_critic=='temporal':
         model.training_settings.update(critic='target_completion_time_distribution',temporal_horizon=config.horizon,temporal_gamma=config.discount_gamma,q_target='observed_completion_paths_with_censoring',temporal_work_units_cap=2,critic_team_input='sum_expected_target_rewards_before_deadline',critic_loss='completion_path_negative_log_likelihood',huber_delta=None)
-    optimizers = _optimizers(model, learning_rate)
+    optimizers = _optimizers(model, learning_rate, actor_learning_rate)
+    model.training_settings['actor_learning_rate'] = optimizers[0].param_groups[0]['lr']
     (completed, episode_rows, evaluation_rows) = (start_transitions, [], [])
     end_transitions = start_transitions + total_agent_transitions
     best_key = previous_best_key if previous_best_key is not None else (-float('inf'), -float('inf'))
