@@ -102,6 +102,8 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
             reward='value of first detections',
             actions=('full search-support rectangular partition; choose every physics step'
                      if config.exploration_every_step else
+                     f'full search-support rectangular partition; reselect every {config.exploration_transit_reselect_seconds:g}s during approach; lock after first sweep waypoint'
+                     if config.exploration_transit_reselect_seconds else
                      'full search-support rectangular partition; hold until one sweep completes'))
         if model.architecture in ('polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
             payload['training_settings'].update(

@@ -9,6 +9,7 @@ export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Same-candidate peer attention; selected-pair embedding Q and COMA advantages.
 # Collect 8 environments x 1800 physics steps per update.
 # Simulation workers stay at 8; actor loss still uses decision samples only.
+# Reselect every 10 seconds during approach; finish a sweep once its first waypoint is reached.
 exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --mode belief --algorithm target_coma --device "${DEVICE:-cuda}" \
   --config "${CONFIG:-configs/belief_exploration.json}" \
@@ -17,6 +18,7 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \
   --env-workers "${ENV_WORKERS:-8}" \
   --rollout-steps "${ROLLOUT_STEPS:-1800}" \
+  --exploration-transit-reselect-seconds "${TRANSIT_RESELECT_SECONDS:-10}" \
   --epochs "${EPOCHS:-4}" --critic-epochs "${CRITIC_EPOCHS:-4}" \
   --minibatch-size "${MINIBATCH_SIZE:-32}" \
   --learning-rate "${LEARNING_RATE:-0.0005}" \

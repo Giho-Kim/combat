@@ -252,6 +252,8 @@ def _train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_d
         actor_advantage='observed return minus frozen behavior state value',
         collection=('frozen policy; complete episode waves; per-physics-step decisions'
                     if config.exploration_every_step else
+                    f'frozen policy; complete episode waves; approach decisions every {config.exploration_transit_reselect_seconds:g}s then locked sweep'
+                    if config.exploration_transit_reselect_seconds else
                     'frozen policy; complete episode waves; asynchronous per-drone polygon options'),
         budget='agent physics transitions; finish episode wave before updating/stopping',
         checkpoint_kind='weights/optimizer; not an exact environment/RNG resume')

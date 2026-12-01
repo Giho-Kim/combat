@@ -78,6 +78,11 @@ def command_config(args):
         if not getattr(args, 'exploration_ppo', False):
             raise ValueError('--exploration-every-step requires --exploration-ppo')
         config = replace(config, exploration_every_step=True)
+    transit_interval = getattr(args, 'exploration_transit_reselect_seconds', None)
+    if transit_interval is not None:
+        if not config.belief_exploration_only:
+            raise ValueError('--exploration-transit-reselect-seconds requires polygon exploration')
+        config = replace(config, exploration_transit_reselect_seconds=transit_interval)
     return config
 
 
@@ -281,6 +286,8 @@ def main():
         help='Exploration only: complete polygon-decision rollouts and PPO with Monte Carlo return minus V; --rollout-steps counts decision samples')
     s.choices['train'].add_argument('--exploration-every-step', action='store_true',
         help='Exploration PPO: choose a region and collect a training sample every physics step')
+    s.choices['train'].add_argument('--exploration-transit-reselect-seconds', type=float, default=None,
+        help='Polygon exploration: reselect during approach at this interval; lock after the first sweep waypoint (0 disables)')
     s.choices['train'].add_argument('--exploration-checkpoint-interval', type=int, default=500000,
         help='Exploration numbered checkpoint interval in agent transitions (default: 500000)')
     s.choices['train'].add_argument('--checkpoint-interval', type=int, default=500000,

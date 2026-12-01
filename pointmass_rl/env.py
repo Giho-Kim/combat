@@ -101,6 +101,7 @@ class Config:
     belief_lawnmower: bool = True
     belief_exploration_only: bool = False
     exploration_every_step: bool = False
+    exploration_transit_reselect_seconds: float = 0.0  # Zero preserves whole-sweep commitment.
     belief_sweep_spacing: float = 1.0  # 100 m lanes for polygon exploration.
     belief_initial_intel: bool = False
     belief_report_min_separation: float = 0.0  # Report sites versus unreported formation, map units.
@@ -121,6 +122,11 @@ class Config:
     def __post_init__(self):
         if type(self.exploration_every_step) is not bool:
             raise ValueError('exploration_every_step must be a boolean')
+        if (not np.isfinite(self.exploration_transit_reselect_seconds)
+                or self.exploration_transit_reselect_seconds < 0):
+            raise ValueError('exploration_transit_reselect_seconds must be nonnegative')
+        if self.exploration_transit_reselect_seconds and self.exploration_every_step:
+            raise ValueError('Transit reselection and exploration_every_step are mutually exclusive')
         if type(self.belief_exploration_only) is not bool:
             raise ValueError('belief_exploration_only must be a boolean')
         if not np.isfinite(self.belief_sweep_spacing) or self.belief_sweep_spacing <= 0:

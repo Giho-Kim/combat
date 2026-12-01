@@ -86,9 +86,15 @@ class PolygonExplorationWorld(BeliefWorld):
         mask[~decision, 1:] = False
         for i, nav in enumerate(self.navigation):
             if nav is not None and not self.c.exploration_every_step:
-                mask[i] = False
-                mask[i, nav['component']] = True
-                decision[i] = False
+                interval = self.c.exploration_transit_reselect_seconds
+                # Index zero is approach to the first lawnmower waypoint.
+                # Once that waypoint is reached, finish the entire sweep.
+                reselect = (interval > 0 and nav['index'] == 0
+                            and (w.t - nav['last_selection_t']) * self.c.dt >= interval - 1e-9)
+                if not reselect:
+                    mask[i] = False
+                    mask[i, nav['component']] = True
+                    decision[i] = False
         return mask, decision
 
     def observation(self):
@@ -128,9 +134,10 @@ class PolygonExplorationWorld(BeliefWorld):
     def _navigate_polygon(self, i, component):
         w, c = self._world, self.c
         nav = self.navigation[i]
-        if nav is None or (c.exploration_every_step and nav['component'] != component):
+        if nav is None or ((c.exploration_every_step or c.exploration_transit_reselect_seconds > 0)
+                           and nav['component'] != component):
             nav = dict(component=int(component), sweeping=True, index=0, path=None,
-                       waypoints=self._waypoints(component, w.pos[i]))
+                       waypoints=self._waypoints(component, w.pos[i]), last_selection_t=w.t)
             self.navigation[i] = nav
         budget = c.final_mission_speed*c.dt
         while budget > 1e-10 and nav['index'] < len(nav['waypoints']):
@@ -201,6 +208,11 @@ class PolygonExplorationWorld(BeliefWorld):
         self.previous = probabilities.copy()
         self.previous_choice = np.eye(self.action_count, dtype=np.float32)[proposed]
         self.chosen[decision] = proposed[decision]
+        for i in np.flatnonzero(decision):
+            if self.navigation[i] is not None:
+                # Repeating the current choice is still a fresh decision, but
+                # must preserve the current Dubins path and sweep progress.
+                self.navigation[i]['last_selection_t'] = w.t
         before, old_pos = w.discovered.copy(), w.pos.copy()
         for i in np.flatnonzero(w.agent_active):
             self._navigate_polygon(i, proposed[i])
