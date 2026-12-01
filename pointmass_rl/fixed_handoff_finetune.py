@@ -4,7 +4,7 @@ import csv
 import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -215,6 +215,7 @@ def parser():
     p.add_argument('--critic-warmup-episodes', type=int, default=128)
     p.add_argument('--episodes', type=int, default=20000)
     p.add_argument('--handoff-seconds', type=float, default=100.)
+    p.add_argument('--total-horizon', type=int, default=None)
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--batch-episodes', type=int, default=8)
     p.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
@@ -241,6 +242,10 @@ def main():
            args.checkpoint_interval, args.handoff_seconds) <= 0:
         raise ValueError('Episode counts, intervals, epochs and handoff time must be positive')
     config = Config.load(args.config)
+    if args.total_horizon is not None:
+        if args.total_horizon <= args.handoff_seconds/config.dt:
+            raise ValueError('Total horizon must exceed the allocation phase')
+        config = replace(config, horizon=args.total_horizon)
     if config.discount_gamma != 1.:
         raise ValueError('Fixed handoff fine-tuning requires undiscounted returns')
     if args.target_kl is not None and (not np.isfinite(args.target_kl) or args.target_kl <= 0):

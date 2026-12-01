@@ -8,8 +8,8 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl.fixed_handoff_finetune \
  --exploration runs/fixed100_mass5_sources/exploration_mass5_2M.pt \
  --allocation runs/fixed100_mass5_sources/allocation_kl5_10M.pt \
  --config runs/fixed100_mass5_sources/config.json \
- --out "${2:-runs/fixed100_mass5_method_${method}}" --episodes "${EPISODES:-20000}" \
- --device cuda --seed 7 --handoff-seconds 100 --workers 8 --batch-episodes 8 \
+ --out "${2:-runs/fixed100_mass5_h1900_${method}}" --episodes "${EPISODES:-20000}" \
+ --device cuda --seed 7 --total-horizon 1900 --handoff-seconds 100 --workers 8 --batch-episodes 8 \
  --learning-rate 0.0001 --critic-learning-rate 0.0001 \
  --epochs 5 --critic-epochs 10 --minibatch-size 16 --entropy-coef 0.001 --policy-clip 0.2 \
  --target-kl 5 --eval-interval 128 --eval-episodes 30 --eval-seed 10000 --checkpoint-interval 128
