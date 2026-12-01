@@ -404,12 +404,18 @@ def update_action_embedding_model(model, target, optimizers, batch, action, old_
         decision_samples=int(batch['decision'].sum()))
 
 
-def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
+def train_belief(*args, env_workers=1, **kwargs):
+    from .exploration_parallel import ExplorationEnvironmentPool
+    with ExplorationEnvironmentPool(env_workers) as pool:
+        return _train_belief(*args, _env_pool=pool, **kwargs)
+
+
+def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  epochs=4, critic_epochs=4, minibatch_size=32, learning_rate=5e-4,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
                  coma_advantage='q', eval_revisit_guard=False, device='cpu',
-                 critic_action_embedding=False, eval_workers=1):
+                 critic_action_embedding=False, eval_workers=1, _env_pool=None):
     if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes,eval_workers)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
@@ -434,8 +440,8 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
             torch.optim.Adam(list(model.q_body.parameters())+list(model.q_head.parameters()), lr=learning_rate, eps=1e-5))
     else:
         optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate,eps=1e-5)
-    worlds=[make_world(config) for _ in range(n_envs)]
-    obs=[w.reset(int(rng.integers(2**31))) for w in worlds]
+    worlds=_env_pool.configure(config, n_envs)
+    obs=_env_pool.reset([int(rng.integers(2**31)) for _ in worlds])
     completed=0
     next_eval=eval_interval if eval_interval else None
     next_checkpoint=checkpoint_interval
@@ -448,6 +454,8 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                   coma_advantage=coma_advantage,eval_seed=eval_seed,eval_episodes=eval_episodes,
                   checkpoint_kind='weights/target/optimizer; not an exact environment/RNG resume')
     metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers)
+    metadata.update(env_workers=_env_pool.workers,
+        environment_execution='persistent_process_workers' if _env_pool.workers > 1 else 'serial')
 
     eval_resolvers = ((GUARDED_EXPLORATION_RESOLVER,) if eval_revisit_guard
                       else ('none', 'score', 'distance'))
@@ -494,15 +502,19 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
             completed+=active_count
             cpu_actions=action.cpu().numpy()
             cpu_probabilities=probabilities[-1].cpu().numpy()
-            for i,world in enumerate(worlds):
-                obs[i],reward,terminated,truncated,metrics=world.step(
-                    final_mission_action(cpu_actions[i]),cpu_probabilities[i])
+            reset_ids, reset_seeds = [], []
+            for i, result in enumerate(_env_pool.step(cpu_actions, cpu_probabilities)):
+                obs[i],reward,terminated,truncated,metrics=result
                 done=terminated or truncated
                 step_reward.append(reward)
                 step_done.append(done)
                 if done:
                     episode_rows.append(dict(agent_transitions=completed,**metrics))
-                    obs[i]=world.reset(int(rng.integers(2**31)))
+                    reset_ids.append(i)
+                    reset_seeds.append(int(rng.integers(2**31)))
+            if reset_ids:
+                for i, observation in zip(reset_ids, _env_pool.reset(reset_seeds, reset_ids)):
+                    obs[i] = observation
             rewards.append(step_reward)
             dones.append(step_done)
             if completed>=total_steps:
@@ -559,6 +571,7 @@ def command_train(args, config):
             learning_rate=args.learning_rate, entropy_coef=args.entropy_coef, policy_clip=args.policy_clip,
             eval_interval=args.eval_interval, eval_episodes=args.eval_episodes, eval_seed=args.eval_seed,
             device=args.device, eval_workers=args.eval_workers, eval_screen_episodes=args.eval_screen_episodes,
+            env_workers=args.env_workers,
             eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
             checkpoint_interval=getattr(args, 'exploration_checkpoint_interval', 500000))
     return train_belief(config,args.steps,args.out,seed=args.seed,n_envs=args.n_envs,
@@ -571,7 +584,7 @@ def command_train(args, config):
             eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
             device=getattr(args, 'device', 'auto'),
             critic_action_embedding=args.target_coma_critic == 'action_embedding',
-            eval_workers=args.eval_workers)
+            eval_workers=args.eval_workers, env_workers=args.env_workers)
 
 
 def command_evaluate(args, config):

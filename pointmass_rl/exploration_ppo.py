@@ -87,7 +87,7 @@ def finish_trajectory(trajectory, gamma):
 
 
 @torch.no_grad()
-def collect_decisions(model, worlds, rng, minimum_samples):
+def collect_decisions(model, worlds, rng, minimum_samples, env_pool=None):
     """Finish every started episode before changing the behavior policy.
 
 minimum_samples is a lower bound; collecting whole waves of episodes also
@@ -97,7 +97,9 @@ Every option receives the shared team rewards during its own time interval.
     device = next(model.parameters()).device
     samples, episodes, transitions = [], [], 0
     while len(samples) < minimum_samples:
-        observations = [w.reset(int(rng.integers(2**31))) for w in worlds]
+        seeds = [int(rng.integers(2**31)) for _ in worlds]
+        observations = (env_pool.reset(seeds) if env_pool is not None else
+                        [w.reset(seed) for w, seed in zip(worlds, seeds)])
         pending = [[None] * w.n for w in worlds]
         trajectories = [[[] for _ in range(w.n)] for w in worlds]
         running = set(range(len(worlds)))
@@ -120,7 +122,9 @@ Every option receives the shared team rewards during its own time interval.
                         pending[i][agent] = dict(obs=observation, agent=int(agent),
                             action=action.copy(), old_logp=float(logps[row, agent]),
                             value=float(values[row]), reward=0., duration=0)
-            for i in sorted(running):
+            step_ids = sorted(running)
+            step_actions, step_probabilities = [], []
+            for i in step_ids:
                 world, obs = worlds[i], observations[i]
                 if i in selected:
                     action, probabilities = selected[i]
@@ -129,7 +133,14 @@ Every option receives the shared team rewards during its own time interval.
                     action = obs['mask'].argmax(-1)
                     probabilities = np.eye(world.action_count, dtype=np.float32)[action]
                 transitions += int(obs['active'].sum())
-                new_obs, reward, terminated, truncated, metrics = world.step(final_mission_action(action), probabilities)
+                step_actions.append(action)
+                step_probabilities.append(probabilities)
+            results = (env_pool.step(step_actions, step_probabilities, step_ids) if env_pool is not None else
+                [worlds[i].step(final_mission_action(action), probability)
+                 for i, action, probability in zip(step_ids, step_actions, step_probabilities)])
+            for i, result in zip(step_ids, results):
+                world = worlds[i]
+                new_obs, reward, terminated, truncated, metrics = result
                 done = terminated or truncated
                 for agent, sample in enumerate(pending[i]):
                     if sample is None:
@@ -190,11 +201,17 @@ def update_decisions(model, optimizer, samples, epochs, critic_epochs, width, en
                 mean_return=float(returns.mean()))
 
 
-def train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_decisions=64,
+def train_exploration_ppo(*args, env_workers=1, **kwargs):
+    from .exploration_parallel import ExplorationEnvironmentPool
+    with ExplorationEnvironmentPool(env_workers) as pool:
+        return _train_exploration_ppo(*args, _env_pool=pool, **kwargs)
+
+
+def _train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_decisions=64,
                           epochs=4, critic_epochs=4, minibatch_size=32, learning_rate=5e-4,
                           entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                           eval_episodes=10, eval_seed=10000, checkpoint_interval=500000, device='auto',
-                          eval_workers=4, eval_screen_episodes=0, eval_revisit_guard=False):
+                          eval_workers=4, eval_screen_episodes=0, eval_revisit_guard=False, _env_pool=None):
     if not config.belief_exploration_only or config.mode != 'belief':
         raise ValueError('Decision PPO requires belief_exploration_only in belief mode')
     if eval_revisit_guard and config.belief_representation != 'gaussian_uniform':
@@ -223,7 +240,7 @@ def train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_de
     model = ExplorationPPOActorCritic(absolute_positions=True).to(device)
     print(f'Device: {device}' + (f' ({torch.cuda.get_device_name(device)})' if device.type == 'cuda' else ''), flush=True)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, eps=1e-5)
-    worlds = [PolygonExplorationWorld(config) for _ in range(n_envs)]
+    worlds = _env_pool.configure(config, n_envs)
     metadata = dict(seed=seed, mode='belief', algorithm='polygon_decision_ppo', agent_transitions=0,
         decision_samples=0, device=str(device), n_envs=n_envs, rollout_decisions=rollout_decisions, epochs=epochs,
         critic_epochs=critic_epochs, minibatch_size=minibatch_size, learning_rate=learning_rate,
@@ -238,6 +255,8 @@ def train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_de
                     'frozen policy; complete episode waves; asynchronous per-drone polygon options'),
         budget='agent physics transitions; finish episode wave before updating/stopping',
         checkpoint_kind='weights/optimizer; not an exact environment/RNG resume')
+    metadata.update(env_workers=_env_pool.workers,
+        environment_execution='persistent_process_workers' if _env_pool.workers > 1 else 'serial')
     episode_rows, evaluation_rows, update_rows = [], [], []
     screen_rows = []
     best = (-float('inf'), -float('inf'))
@@ -292,7 +311,7 @@ def train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_de
 
     save('latest.pt')
     while metadata['agent_transitions'] < total_steps:
-        samples, episodes, steps = collect_decisions(model, worlds, rng, rollout_decisions)
+        samples, episodes, steps = collect_decisions(model, worlds, rng, rollout_decisions, env_pool=_env_pool)
         diagnostics = update_decisions(model, optimizer, samples, epochs, critic_epochs,
                                        minibatch_size, entropy_coef, policy_clip)
         metadata['agent_transitions'] += steps

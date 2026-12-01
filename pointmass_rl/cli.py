@@ -149,6 +149,7 @@ def train(args):
             entropy_coef=args.entropy_coef, policy_clip=args.policy_clip,
             policy_temperature=args.policy_temperature,
             actor_samples=args.actor_samples,
+            actor_decision_minibatches=args.actor_decision_minibatches,
             guided_training=args.guided_training,
             coma_advantage=args.coma_advantage, critic_epochs=args.critic_epochs,
             target_coma_critic=args.target_coma_critic,
@@ -287,7 +288,7 @@ def main():
     s.choices['train'].add_argument('--eval-workers', type=int, default=4,
         help='Evaluation worker processes across policy/episode pairs; 1 runs serially (default: 4)')
     s.choices['train'].add_argument('--env-workers', type=int, default=1,
-        help='Allocation physics worker processes; GPU inference/updates stay centralized (default: 1)')
+        help='Training environment worker processes; GPU inference/updates stay centralized (default: 1)')
     s.choices['train'].add_argument('--eval-screen-episodes', type=int, default=0,
         help='Paired seeds for intermediate exploration PPO screening; 0 evaluates every checkpoint on the full suite')
     s.choices['train'].add_argument('--eval-revisit-guard', action='store_true',
@@ -322,6 +323,8 @@ def main():
         help='Train with value/deadline-aware potential shaping and a .02 reassignment cost; no pretraining')
     s.choices['train'].add_argument('--actor-samples', choices=('all', 'events'), default='all',
         help='Actor loss samples: every decision, or start/pre-final_mission-completion/final transitions; decisions and GAE stay per-step')
+    s.choices['train'].add_argument('--actor-decision-minibatches', action='store_true',
+        help='Build allocation actor minibatches from decision rows only; keep critic data unchanged')
     s.choices['train'].add_argument('--epochs', type=int, default=10,
         help='PPO epochs per collected batch (default: 10)')
     for command in ('train', 'evaluate'):

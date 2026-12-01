@@ -13,6 +13,7 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --target-critic action_embedding \
   --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_action_embedding_coma}" \
   --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \
+  --env-workers "${ENV_WORKERS:-8}" \
   --rollout-steps "${ROLLOUT_STEPS:-64}" \
   --epochs "${EPOCHS:-4}" --critic-epochs "${CRITIC_EPOCHS:-4}" \
   --minibatch-size "${MINIBATCH_SIZE:-32}" \

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Actor-shaped Q: mark selected pairs with one learned vector, then team pooling.
+# Actor minibatches contain decision rows only; critic retains all rollout states.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export OPENBLAS_NUM_THREADS="${BLAS_THREADS:-1}"
@@ -21,6 +22,6 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --epochs "${EPOCHS:-10}" --critic-epochs "${CRITIC_EPOCHS:-10}" \
   --minibatch-size "${MINIBATCH_SIZE:-256}" --critic-minibatch-size "${CRITIC_MINIBATCH_SIZE:-256}" \
   --coma-advantage q --entropy-coef "${ENTROPY_COEF:-0.001}" \
-  --actor-samples all --decision-interval 1 \
+  --actor-samples all --actor-decision-minibatches --decision-interval 1 \
   --checkpoint-interval 500000 --eval-interval "${EVAL_INTERVAL:-500000}" \
   --eval-episodes "${EVAL_EPISODES:-30}" --eval-seed 10000
