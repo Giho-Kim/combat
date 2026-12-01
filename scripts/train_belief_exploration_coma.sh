@@ -7,14 +7,16 @@ export OMP_NUM_THREADS="${BLAS_THREADS:-1}"
 export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Usage: bash scripts/train_belief_exploration_coma.sh [agent_transitions] [new_output_directory]
 # Same-candidate peer attention; selected-pair embedding Q and COMA advantages.
+# Match allocation collection: 32 environments x 200 physics steps per update.
+# Simulation workers stay at 8; actor loss still uses decision samples only.
 exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --mode belief --algorithm target_coma --device "${DEVICE:-cuda}" \
   --config "${CONFIG:-configs/belief_exploration.json}" \
   --target-critic action_embedding \
   --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_action_embedding_coma}" \
-  --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \
+  --seed "${SEED:-7}" --n-envs "${N_ENVS:-32}" \
   --env-workers "${ENV_WORKERS:-8}" \
-  --rollout-steps "${ROLLOUT_STEPS:-64}" \
+  --rollout-steps "${ROLLOUT_STEPS:-200}" \
   --epochs "${EPOCHS:-4}" --critic-epochs "${CRITIC_EPOCHS:-4}" \
   --minibatch-size "${MINIBATCH_SIZE:-32}" \
   --learning-rate "${LEARNING_RATE:-0.0005}" \
