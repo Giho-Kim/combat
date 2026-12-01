@@ -281,7 +281,11 @@ def _model_critic_state(model, world, schedule):
         target_start = 3 + 5 * model.n_agents
         drones = state[3:target_start].reshape(model.n_agents, 5)
         target_end = target_start + model.target_features * model.n_targets
-        parts = [state[:1], drones[:, [0, 1, 2, 4]].reshape(-1), state[target_start:target_end]]
+        body = getattr(model, 'q_body', None)
+        if body is None:
+            body = model.critic_body
+        status = 3 if getattr(body, 'drone_status', 'progress') == 'busy' else 4
+        parts = [state[:1], drones[:, [0, 1, 2, status]].reshape(-1), state[target_start:target_end]]
         if model.critic_final_mission_participants:
             parts.append(world.final_mission_participants.astype(np.float32).reshape(-1))
         state = np.concatenate(parts)
@@ -885,6 +889,7 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
             model.training_settings['algorithm'] = 'model_assisted_counterfactual_ppo'
             model.training_settings['actor_advantage'] += f'+{lookahead_credit:g}*counterfactual_assignment_completion_score_forecast'
     model.training_settings['critic_type_self_attention'] = critic_body.drone_self is not None
+    model.training_settings['critic_drone_status'] = getattr(critic_body, 'drone_status', 'progress')
     if getattr(critic_body, 'peer_attention', False):
         model.training_settings.update(critic='actor_shaped_peer_attention_team_Q_with_target_Q',
             critic_action_encoding='own_and_peer_current_choice_for_each_candidate',

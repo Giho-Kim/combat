@@ -15,6 +15,7 @@ class ContextValueBody(nn.Module):
         super().__init__()
         self.global_context = True
         self.action_conditioned = False
+        self.drone_status = 'busy'
         self.time_concat = self.absolute_positions = self.compact_drones = self.compact_regions = True
         self.drone_self = self.target_self = None
         self.team_attention_pool = team_attention_pool
@@ -41,6 +42,7 @@ class ContextValueBody(nn.Module):
         peer_weight = state_dict.get(prefix+'peer_encoder.0.weight')
         if peer_weight is not None and peer_weight.shape[1] != self.peer_encoder[0].in_features:
             self.peer_encoder = mlp(peer_weight.shape[1], reference.shape[0]).to(reference)
+        self.drone_status = 'busy' if self.peer_encoder[0].in_features == 7 else 'progress'
         if prefix+'candidate_encoder.0.weight' in state_dict:
             self.candidate_encoder = mlp(reference.shape[1]-5, reference.shape[0]).to(reference)
         else:
