@@ -26,12 +26,40 @@ class FixedHandoffWorld(SearchFinalMissionWorld):
         return np.asarray(terminate, dtype=bool) & self._world.agent_active & ~self.final_mission_agent
 
 
-def initialize(exploration, allocation, config, handoff_seconds):
+def initialize(exploration, allocation, config, handoff_seconds, method='mc', gae_lambda=.97):
     torch.set_num_threads(1)
     policies = FrozenPolicies(exploration, allocation, config)
     if not hasattr(policies.exploration, 'state_value'):
         raise ValueError('A PPO exploration checkpoint with state_value is required')
-    WORKER.update(policies=policies, config=config, handoff_seconds=handoff_seconds)
+    if method == 'coma':
+        policies.exploration = make_coma(policies.exploration, config).eval().requires_grad_(False)
+    WORKER.update(policies=policies, config=config, handoff_seconds=handoff_seconds, method=method, gae_lambda=gae_lambda)
+
+
+def make_coma(pretrained, config):
+    from .belief_training import make_model
+    model = make_model(config, critic_action_embedding=True)
+    model.actor_body.load_state_dict(pretrained.actor_body.state_dict())
+    model.actor_head.load_state_dict(pretrained.actor_head.state_dict())
+    return model
+
+
+def gae_targets(samples, trace_lambda):
+    """Semi-Markov GAE over joint selection events; gamma=1, lambda per event.
+
+    The final event receives all subsequent allocation rewards with no bootstrap.
+    Each sample return is its complete undiscounted reward-to-go.
+    """
+    carry = 0.
+    for index in reversed(range(len(samples))):
+        sample = samples[index]
+        following = samples[index+1] if index+1 < len(samples) else None
+        segment_reward = sample['return'] - (following['return'] if following else 0.)
+        next_value = following['old_value'] if following else 0.
+        delta = segment_reward+next_value-sample['old_value']
+        carry = delta+trace_lambda*carry
+        sample['advantage'] = carry
+        sample['value_target'] = carry+sample['old_value']
 
 
 @torch.no_grad()
@@ -64,7 +92,8 @@ def collect_episode(task):
             probabilities = distribution.probs.numpy()
             if learn.any() and not deterministic:
                 samples.append(dict(obs=obs, action=action.numpy(), mask=mask.copy(), learn=learn.copy(),
-                    old_logp=distribution.log_prob(action).numpy(), old_value=float(model.state_value(batch)[0]),
+                    old_logp=distribution.log_prob(action).numpy(), old_probs=probabilities.copy(),
+                    old_value=0. if WORKER['method'] == 'coma' else float(model.state_value(batch)[0]),
                     prefix=earned))
             action = action.numpy()
             if deterministic:
@@ -81,6 +110,8 @@ def collect_episode(task):
         earned += reward
     for sample in samples:
         sample['return'] = earned-sample.pop('prefix')
+    if WORKER['method'] == 'gae':
+        gae_targets(samples, WORKER['gae_lambda'])
     metrics = dict(seed=int(seed), **world.metrics(),
         early_forced_handoffs=sum(h['count'] for h in handoffs if h['early_forced']),
         handoff_steps=','.join(str(h['step']) for h in handoffs),
@@ -97,10 +128,13 @@ def update(model, actor_optimizer, critic_optimizer, samples, args):
     if not samples:
         return dict(decision_samples=0, actor_loss=0., value_loss=0., entropy=0.)
     device = next(model.parameters()).device
-    returns = torch.tensor([r['return'] for r in samples], dtype=torch.float32, device=device)
+    if args.method == 'coma':
+        return update_coma(model, actor_optimizer, critic_optimizer, samples, args)
+    returns = torch.tensor([r.get('value_target', r['return']) for r in samples], dtype=torch.float32, device=device)
     old_values = torch.tensor([r['old_value'] for r in samples], dtype=torch.float32, device=device)
     # Fixed behavior-state baseline, before fitting the critic on this batch.
-    advantages = returns-old_values
+    advantages = (torch.tensor([r['advantage'] for r in samples], dtype=torch.float32, device=device)
+                  if args.method == 'gae' else returns-old_values)
     multiplicities = torch.tensor([int(r['learn'].sum()) for r in samples], device=device)
     mean = (advantages*multiplicities).sum()/multiplicities.sum()
     variance = ((advantages-mean).square()*multiplicities).sum()/multiplicities.sum()
@@ -152,6 +186,23 @@ def update(model, actor_optimizer, critic_optimizer, samples, args):
         actor_stop_kl=stop_kl, actor_optimizer_steps=len(actor_losses))
 
 
+def update_coma(model, actor_optimizer, critic_optimizer, samples, args):
+    from copy import deepcopy
+    from .belief_training import update_action_embedding_model
+    device = next(model.parameters()).device
+    obs = stack_observations([s['obs'] for s in samples], device=device)
+    tensor = lambda key: torch.as_tensor(np.stack([s[key] for s in samples]), device=device)
+    obs['decision'] = tensor('learn')
+    obs['mask'] = tensor('mask')
+    target = deepcopy(model).requires_grad_(False)
+    metrics = update_action_embedding_model(model, target, (actor_optimizer, critic_optimizer),
+        obs, tensor('action'), tensor('old_logp'), tensor('old_probs'), tensor('return').float(),
+        args.epochs, args.critic_epochs, args.minibatch_size, args.entropy_coef, args.policy_clip,
+        target_kl=args.target_kl)
+    metrics['value_loss'] = metrics['q_loss']
+    return metrics
+
+
 def parser():
     p = argparse.ArgumentParser(__doc__)
     p.add_argument('--exploration', default='runs/belief_exploration_context_ppo/checkpoint_2012087.pt')
@@ -159,6 +210,9 @@ def parser():
     p.add_argument('--config', default='configs/belief_exploration.json')
     p.add_argument('--out', default='runs/belief_mass1_fixed100_finetune')
     p.add_argument('--resume', default=None)
+    p.add_argument('--method', choices=('mc','gae','coma'), default='mc')
+    p.add_argument('--gae-lambda', type=float, default=.97)
+    p.add_argument('--critic-warmup-episodes', type=int, default=128)
     p.add_argument('--episodes', type=int, default=20000)
     p.add_argument('--handoff-seconds', type=float, default=100.)
     p.add_argument('--workers', type=int, default=8)
@@ -196,6 +250,10 @@ def main():
     model, _, source = load_belief_checkpoint(args.resume or args.exploration, config)
     if not hasattr(model, 'state_value'):
         raise ValueError('PPO exploration checkpoint required')
+    if not 0 <= args.gae_lambda <= 1 or args.critic_warmup_episodes < 0:
+        raise ValueError('Invalid GAE lambda or critic warmup')
+    if args.method == 'coma' and not args.resume:
+        model = make_coma(model, config)
     model.requires_grad_(True).to(args.device)
     actor = torch.optim.Adam(list(model.actor_body.parameters())+list(model.actor_head.parameters()),
                              lr=args.learning_rate, eps=1e-5)
@@ -209,7 +267,8 @@ def main():
         frozen='original pretrained allocation model; no learned handoff network',
         handoff=f'all active explorers switch when remaining <= {args.handoff_seconds:g} seconds; no early forced handoff or target availability/capacity admission',
         reward='actual target processing team score increments only; no discovery bonus',
-        actor_advantage='complete-episode team reward-to-go minus behavior-state V(s); normalized over active decisions',
+        actor_advantage=dict(mc='MC return minus behavior V', gae='selection-event GAE, gamma=1, lambda per event', coma='MC-fitted Q minus counterfactual policy-weighted Q')[args.method],
+        critic_initialization='fresh action-embedding Q' if args.method=='coma' else 'pretrained exploration V',
         allocation_rule='frozen deterministic allocation actor with score resolver and deadline mask',
         exploration_rule='training: stochastic with environment action mask only; evaluation: deterministic score_time_limit resolver plus ExplorationRevisitGuard',
         evaluation='fixed seeds; separate from random training episodes', gamma=1.)
@@ -230,12 +289,18 @@ def main():
     best = -float('inf')
     def save(name):
         payload = dict(source)
-        payload.update(state_dict=model.state_dict(), target_state_dict=model.state_dict(), config=asdict(config),
+        payload.update(architecture=model.architecture, state_dict=model.state_dict(), target_state_dict=model.state_dict(), config=asdict(config),
             metadata=metadata.copy(), optimizer_state_dict=actor.state_dict(),
             critic_optimizer_state_dict=critic.state_dict(), allocation_source=args.allocation,
             numpy_rng_state=rng.bit_generator.state, torch_rng_state=torch.get_rng_state())
         payload['training_settings'] = dict(source.get('training_settings', {}),
-            update='fixed-handoff exploration PPO with Monte Carlo returns and learned V baseline')
+            update='fixed-handoff '+args.method,
+            method=args.method, critic_warmup_episodes=args.critic_warmup_episodes)
+        if args.method == 'coma':
+            payload['training_settings'].update(critic='actor_shaped_pair_action_embedding_team_Q',
+                critic_attention='actor_rule_same_candidate_peers', critic_action_encoding='selected_pair_embedding',
+                critic_peer_token_width=7, critic_candidate_token_width=0,
+                q_target='complete_episode_MC_return', shared_optimizer=False)
         temp = out/(name+'.tmp')
         torch.save(payload, temp)
         temp.replace(out/name)
@@ -258,7 +323,7 @@ def main():
     if not args.resume:
         save('checkpoint_0.pt')
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=multiprocessing.get_context('spawn'),
-            initializer=initialize, initargs=(args.exploration, args.allocation, config, args.handoff_seconds)) as pool:
+            initializer=initialize, initargs=(args.exploration, args.allocation, config, args.handoff_seconds, args.method, args.gae_lambda)) as pool:
         evaluate(pool)
         next_eval = (metadata['episodes_done']//args.eval_interval+1)*args.eval_interval
         next_checkpoint = (metadata['episodes_done']//args.checkpoint_interval+1)*args.checkpoint_interval
@@ -269,7 +334,13 @@ def main():
             results = list(pool.map(collect_episode, [(weights, int(seed), False)
                 for seed in rng.integers(0, 2**30, size=count)]))
             samples = [sample for records, _ in results for sample in records]
+            warmup = metadata['episodes_done'] < args.critic_warmup_episodes
+            actor_epochs = args.epochs
+            if warmup:
+                args.epochs = 0
             diagnostics = update(model, actor, critic, samples, args)
+            args.epochs = actor_epochs
+            diagnostics['critic_warmup'] = int(warmup)
             metadata['episodes_done'] += count
             row = dict(episodes=metadata['episodes_done'],
                 team_return=float(np.mean([r['team_return'] for _, r in results])), **diagnostics)
