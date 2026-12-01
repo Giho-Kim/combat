@@ -133,8 +133,8 @@ class ContextValueBody(nn.Module):
 
 class ContextActionQBody(ContextValueBody):
     """Same state pair encoder as V; add one vector only to currently selected pairs."""
-    def __init__(self, hidden=64):
-        super().__init__(hidden)
+    def __init__(self, hidden=64, candidate_width=6):
+        super().__init__(hidden, candidate_width=candidate_width)
         self.action_conditioned = True
         self.selected_embedding = nn.Parameter(torch.empty(hidden))
         nn.init.normal_(self.selected_embedding, std=.02)
@@ -186,3 +186,43 @@ class PolygonContextValueBody(ContextValueBody):
         return self.context_features(obs['drones'][..., [0, 1, 5, 6, 3]],
             torch.cat((records[..., :10], records[..., 12:]), -1), obs['time'],
             obs['previous'], obs['previous_choice'], obs['active'], obs['valid'])
+
+
+class PolygonContextActionQBody(ContextActionQBody):
+    """Exploration Q with action-independent pair attention and selected-pair marking."""
+    def __init__(self, hidden=64):
+        super().__init__(hidden, candidate_width=16)
+
+    def encode_observation(self, obs):
+        records = obs['beliefs']
+        return self.encode_context_pairs(obs['drones'][..., [0, 1, 5, 6, 3]],
+            torch.cat((records[..., :10], records[..., 12:]), -1), obs['time'],
+            obs['previous'], obs['previous_choice'], obs['active'], obs['valid'])
+
+    def forward(self, obs, joint_action):
+        if joint_action is None or joint_action.shape != obs['active'].shape:
+            raise ValueError('Exploration Q requires one current action per drone')
+        if joint_action.dtype not in (torch.int32, torch.int64):
+            raise ValueError('Exploration actions must be integer candidate IDs')
+        if torch.any((joint_action < 0) | (joint_action >= obs['beliefs'].shape[1])):
+            raise ValueError('Invalid exploration candidate ID')
+        pairs, valid = self.encode_observation(obs)
+        return self.action_features(pairs, valid, obs['time'], joint_action)
+
+    @torch.no_grad()
+    def advantages(self, obs, actions, probabilities, head, sampled_returns=None):
+        pairs, valid = self.encode_observation(obs)
+        actual = (head(self.action_features(pairs, valid, obs['time'], actions)).squeeze(-1)
+                  if sampled_returns is None else sampled_returns)
+        batch, n = actions.shape
+        deciding = obs['decision'] & obs['active']
+        rows, agents, candidates = (obs['mask'] & deciding[..., None]).nonzero(as_tuple=True)
+        baseline = actual.new_zeros(batch*n)
+        # Only the marked tokens and pooling change; encode the belief state once.
+        for start in range(0, len(rows), 128):
+            ix, agent, alternative = rows[start:start+128], agents[start:start+128], candidates[start:start+128]
+            changed = actions[ix].clone()
+            changed[torch.arange(len(ix), device=actions.device), agent] = alternative
+            q = head(self.action_features(pairs[ix], valid[ix], obs['time'][ix], changed)).squeeze(-1)
+            baseline.index_add_(0, ix*n+agent, probabilities[ix, agent, alternative]*q)
+        return (actual[:, None]-baseline.reshape(batch, n)).masked_fill(~deciding, 0.)

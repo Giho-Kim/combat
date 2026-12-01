@@ -6,11 +6,12 @@ export MKL_NUM_THREADS="${BLAS_THREADS:-1}"
 export OMP_NUM_THREADS="${BLAS_THREADS:-1}"
 export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Usage: bash scripts/train_belief_exploration_coma.sh [agent_transitions] [new_output_directory]
-# Absolute-position exploration actor with joint-action Q and COMA advantages.
+# Same-candidate peer attention; selected-pair embedding Q and COMA advantages.
 exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
-  --mode belief --algorithm target_allocation --device "${DEVICE:-cuda}" \
+  --mode belief --algorithm target_coma --device "${DEVICE:-cuda}" \
   --config "${CONFIG:-configs/belief_exploration.json}" \
-  --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_coma_entropy0001}" \
+  --target-critic action_embedding \
+  --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_action_embedding_coma}" \
   --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \
   --rollout-steps "${ROLLOUT_STEPS:-64}" \
   --epochs "${EPOCHS:-4}" --critic-epochs "${CRITIC_EPOCHS:-4}" \
@@ -20,4 +21,5 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --coma-advantage q \
   --exploration-checkpoint-interval "${CHECKPOINT_INTERVAL:-500000}" \
   --eval-interval "${EVAL_INTERVAL:-500000}" --eval-revisit-guard \
-  --eval-episodes "${EVAL_EPISODES:-10}" --eval-seed "${EVAL_SEED:-10000}"
+  --eval-workers "${EVAL_WORKERS:-8}" \
+  --eval-episodes "${EVAL_EPISODES:-30}" --eval-seed "${EVAL_SEED:-10000}"

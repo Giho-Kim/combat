@@ -33,7 +33,12 @@ def make_world(config):
 
 
 def make_model(config, hidden=64, *, exploration_absolute=True, critic_time_concat=True, critic_absolute_positions=True,
-               critic_compact_drones=True, critic_compact_regions=True, critic_peer_attention=True, critic_global_context=False, critic_team_attention_pool=True):
+               critic_compact_drones=True, critic_compact_regions=True, critic_peer_attention=True, critic_global_context=False, critic_team_attention_pool=True, critic_action_embedding=False):
+    if critic_action_embedding:
+        if not config.belief_exploration_only:
+            raise ValueError('Action-embedding belief COMA requires polygon exploration')
+        from .exploration import ExplorationActionEmbeddingCOMAActorCritic
+        return ExplorationActionEmbeddingCOMAActorCritic(hidden)
     if config.belief_exploration_only:
         from .exploration import ExplorationActorCritic, ExplorationCOMAActorCritic
         if exploration_absolute:
@@ -69,7 +74,10 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
         payload['training_settings']['critic_relation_coordinates'] = (
             'absolute_candidate_and_drone_in_pair_tokens' if getattr(model.q_body, 'peer_attention', False) else
             ('absolute_target_xy_drone_xy' if model.q_body.absolute_positions else 'relative_xy'))
-    if optimizer is not None:
+    if isinstance(optimizer, tuple):
+        payload['actor_optimizer_state_dict'] = optimizer[0].state_dict()
+        payload['critic_optimizer_state_dict'] = optimizer[1].state_dict()
+    elif optimizer is not None:
         payload['optimizer_state_dict']=optimizer.state_dict()
     if config.belief_representation == 'gaussian_uniform':
         payload['training_settings'].update(
@@ -121,6 +129,16 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
                 if model.q_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
             critic_pooling='team_query_softmax_attention' if model.q_body.team_attention_pool else 'gated_sum',
             critic_pool_queries=1 if model.q_body.team_attention_pool else 0)
+    if hasattr(getattr(model, 'q_body', None), 'selected_embedding'):
+        payload['training_settings'].update(shared_encoder=False, shared_optimizer=False,
+            policy='absolute-position exploration actor with same-candidate peer attention',
+            critic='actor_shaped_pair_action_embedding_team_Q_with_target_Q',
+            critic_action_encoding='add_shared_learned_vector_to_currently_selected_pairs_only_before_pooling',
+            critic_action_embedding_width=model.hidden, critic_query_width=24,
+            critic_peer_token_width=7, critic_candidate_token_width=0,
+            update='fit Q first; freeze COMA advantages; PPO actor update with separate optimizer',
+            actor_advantage='Q(s,a)-sum_a_i pi_old(a_i|o_i)Q(s,(a_-i,a_i))',
+            q_target='sampled_SARSA_TD_lambda_return', discount='physical-step gamma')
     torch.save(payload,Path(path))
 
 
@@ -128,6 +146,7 @@ def load_belief_checkpoint(path, config=None):
     payload=torch.load(path,map_location='cpu',weights_only=False)
     if payload.get('architecture') not in (BeliefActorCritic.architecture, 'belief_target_coma_gaussian_uniform_v2',
                                            'polygon_exploration_target_allocation', 'polygon_exploration_coma_absolute',
+                                           'polygon_exploration_action_embedding_coma_absolute',
                                            'polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
         raise ValueError('Belief mode requires a belief checkpoint; Target Allocation uses --mode known')
     config=config or Config.from_saved_dict(payload['config'])
@@ -138,7 +157,9 @@ def load_belief_checkpoint(path, config=None):
         raise ValueError('Checkpoint belief representation differs from config; train a new model for gaussian_uniform')
     from .peer_critic import critic_options
     options = critic_options(payload['state_dict'])
-    if payload['architecture'] in ('polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
+    if payload['architecture'] == 'polygon_exploration_action_embedding_coma_absolute':
+        model = make_model(config, payload['hidden'], critic_action_embedding=True)
+    elif payload['architecture'] in ('polygon_exploration_decision_ppo', 'polygon_exploration_decision_ppo_absolute'):
         if not config.belief_exploration_only:
             raise ValueError('Decision PPO checkpoint requires exploration-only config')
         from .exploration import ExplorationPPOActorCritic
@@ -290,6 +311,9 @@ def _write_csv(path, rows):
 
 def update_model(model, target, optimizer, batch, action, old_logp, probs, returns,
                  epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q'):
+    if isinstance(optimizer, tuple):
+        return update_action_embedding_model(model, target, optimizer, batch, action, old_logp,
+            probs, returns, epochs, critic_epochs, width, entropy_coef, clip, coma_advantage)
     q_losses=[]
     size=len(action)
     device=action.device
@@ -332,12 +356,61 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
                 actor_loss=float(np.mean(actor_losses)) if actor_losses else 0.)
 
 
+def update_action_embedding_model(model, target, optimizers, batch, action, old_logp, probs,
+                                  returns, epochs, critic_epochs, width, entropy_coef, clip,
+                                  coma_advantage='q'):
+    actor_optimizer, critic_optimizer = optimizers
+    actor_parameters = list(model.actor_body.parameters())+list(model.actor_head.parameters())
+    critic_parameters = list(model.q_body.parameters())+list(model.q_head.parameters())
+    size, device = len(action), action.device
+    q_losses, actor_losses, entropies = [], [], []
+    for _ in range(critic_epochs):
+        for ix in torch.randperm(size, device=device).split(width):
+            loss = nn.functional.huber_loss(model.joint_q(subset(batch, ix), action[ix]), returns[ix], delta=10.)
+            critic_optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(critic_parameters, 5.)
+            critic_optimizer.step()
+            target.soft_update(model)
+            q_losses.append(float(loss.detach()))
+    with torch.no_grad():
+        advantage = torch.cat([model.advantages(subset(batch, slice(i, i+32)), action[i:i+32],
+            probs[i:i+32], returns[i:i+32] if coma_advantage == 'sampled_return' else None)
+            for i in range(0, size, 32)])
+        chosen = advantage[batch['decision']]
+        if len(chosen):
+            advantage = (advantage-chosen.mean())/(chosen.std(unbiased=False)+1e-5)
+    for _ in range(epochs):
+        for ix in torch.randperm(size, device=device).split(width):
+            obs = subset(batch, ix)
+            deciding = obs['decision']
+            if not deciding.any():
+                continue
+            distribution = model.distribution(obs)
+            ratio = (distribution.log_prob(action[ix])-old_logp[ix]).exp()
+            surrogate = torch.minimum(ratio*advantage[ix], ratio.clamp(1-clip, 1+clip)*advantage[ix])
+            entropy = distribution.entropy()[deciding].mean()
+            loss = -surrogate[deciding].mean()-entropy_coef*entropy
+            actor_optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(actor_parameters, 5.)
+            actor_optimizer.step()
+            target.soft_update(model)
+            actor_losses.append(float(loss.detach()))
+            entropies.append(float(entropy.detach()))
+    return dict(q_loss=float(np.mean(q_losses)) if q_losses else 0.,
+        actor_loss=float(np.mean(actor_losses)) if actor_losses else 0.,
+        entropy=float(np.mean(entropies)) if entropies else 0.,
+        decision_samples=int(batch['decision'].sum()))
+
+
 def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  epochs=4, critic_epochs=4, minibatch_size=32, learning_rate=5e-4,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
-                 coma_advantage='q', eval_revisit_guard=False, device='cpu'):
-    if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes)<=0:
+                 coma_advantage='q', eval_revisit_guard=False, device='cpu',
+                 critic_action_embedding=False, eval_workers=1):
+    if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes,eval_workers)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
         raise ValueError('Invalid optimization or evaluation settings')
@@ -352,10 +425,15 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
         raise ValueError(f'Existing experiment: {out}; choose a new output directory')
     out.mkdir(parents=True,exist_ok=True)
     config.save(out/'config.json')
-    model=make_model(config).to(device)
+    model=make_model(config, critic_action_embedding=critic_action_embedding).to(device)
     print(f'Training device: {device}', flush=True)
     target=deepcopy(model).requires_grad_(False)
-    optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate,eps=1e-5)
+    if critic_action_embedding:
+        optimizer = (
+            torch.optim.Adam(list(model.actor_body.parameters())+list(model.actor_head.parameters()), lr=learning_rate, eps=1e-5),
+            torch.optim.Adam(list(model.q_body.parameters())+list(model.q_head.parameters()), lr=learning_rate, eps=1e-5))
+    else:
+        optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate,eps=1e-5)
     worlds=[make_world(config) for _ in range(n_envs)]
     obs=[w.reset(int(rng.integers(2**31))) for w in worlds]
     completed=0
@@ -369,6 +447,7 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                   learning_rate=learning_rate,entropy_coef=entropy_coef,policy_clip=policy_clip,
                   coma_advantage=coma_advantage,eval_seed=eval_seed,eval_episodes=eval_episodes,
                   checkpoint_kind='weights/target/optimizer; not an exact environment/RNG resume')
+    metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers)
 
     eval_resolvers = ((GUARDED_EXPLORATION_RESOLVER,) if eval_revisit_guard
                       else ('none', 'score', 'distance'))
@@ -376,8 +455,15 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
 
     def evaluate_at_current():
         nonlocal best
+        if critic_action_embedding and eval_workers > 1:
+            from .exploration_ppo import evaluate_exploration
+            results = evaluate_exploration(model, config, eval_episodes, eval_seed,
+                                            workers=eval_workers, resolvers=eval_resolvers)
+        else:
+            results = {resolver: evaluate_belief(model,config,eval_episodes,eval_seed,resolver)
+                       for resolver in eval_resolvers}
         for resolver in eval_resolvers:
-            summary,_=evaluate_belief(model,config,eval_episodes,eval_seed,resolver)
+            summary,_=results[resolver]
             evaluation_rows.append(dict(agent_transitions=completed,policy=resolver,**summary))
             print(f'Eval {completed} [{resolver}]: {summary}',flush=True)
             if resolver==eval_resolvers[0]:
@@ -387,6 +473,8 @@ def train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                     save_belief_checkpoint(out/'best.pt',model,target,config,metadata,optimizer)
         _write_csv(out/'training_evaluations.csv',evaluation_rows)
 
+    if critic_action_embedding:
+        save_belief_checkpoint(out/'checkpoint_0.pt',model,target,config,metadata,optimizer)
     if next_eval is not None:
         evaluate_at_current()
     while completed<total_steps:
@@ -455,9 +543,12 @@ def command_train(args, config):
     if args.algorithm!='target_coma':
         raise ValueError('Belief mode uses --algorithm target_coma')
     if (args.guided_training or args.lookahead_credit or args.deadline_mask or args.actor_samples!='all'
-            or args.target_coma_critic!='graph' or args.target_coma_actor!='attention'
+            or args.target_coma_critic not in ('graph', 'action_embedding') or args.target_coma_actor!='attention'
             or args.policy_temperature!=1 or config.sticky_assignment):
-        raise ValueError('Belief mode requires graph/attention, all decision samples, and no legacy execution interventions')
+        raise ValueError('Belief mode requires graph/action_embedding critic, attention actor and no legacy interventions')
+    if args.target_coma_critic == 'action_embedding' and (not config.belief_exploration_only
+                                                       or getattr(args, 'exploration_ppo', False)):
+        raise ValueError('Action-embedding belief COMA requires exploration without --exploration-ppo')
     if args.critic_minibatch_size is not None and args.critic_minibatch_size!=args.minibatch_size:
         raise ValueError('Belief mode uses a shared --minibatch-size in environment steps')
     if getattr(args, 'exploration_ppo', False):
@@ -478,7 +569,9 @@ def command_train(args, config):
             checkpoint_interval=(getattr(args, 'exploration_checkpoint_interval', 500000)
                                  if config.belief_exploration_only else 100000),
             eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
-            device=getattr(args, 'device', 'auto'))
+            device=getattr(args, 'device', 'auto'),
+            critic_action_embedding=args.target_coma_critic == 'action_embedding',
+            eval_workers=args.eval_workers)
 
 
 def command_evaluate(args, config):

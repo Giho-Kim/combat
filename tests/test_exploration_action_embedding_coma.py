@@ -1,0 +1,106 @@
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+
+import torch
+
+from pointmass_rl.belief_policy import BeliefActorCritic, stack_observations
+from pointmass_rl.belief_training import (
+    GUARDED_EXPLORATION_RESOLVER, load_belief_checkpoint, make_model,
+    save_belief_checkpoint, train_belief, update_action_embedding_model,
+)
+from pointmass_rl.env import Config
+from pointmass_rl.exploration import PolygonExplorationWorld
+from pointmass_rl.exploration_ppo import evaluate_exploration
+
+
+class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(17)
+        self.config = replace(Config.load('configs/belief_exploration.json'),
+            n_agents=5, n_targets=5, randomize_counts=False, belief_grid=2,
+            belief_integration_order=8, horizon=3)
+        self.obs = stack_observations([PolygonExplorationWorld(self.config).reset(seed)
+                                       for seed in (17, 18)])
+        self.model = make_model(self.config, hidden=16, critic_action_embedding=True)
+        self.obs['mask'][..., 2:] = False
+        self.probability = self.model.distribution(self.obs).probs.detach()
+        self.action = self.model.distribution(self.obs).sample()
+
+    def test_actor_shaped_inputs_and_selected_pairs_only(self):
+        self.assertEqual(self.model.actor_body.query_encoder[0].in_features, 24)
+        self.assertEqual(self.model.actor_body.peer_encoder[0].in_features, 7)
+        body = self.model.q_body
+        self.assertEqual(body.query_encoder[0].in_features, 24)
+        self.assertEqual(body.peer_encoder[0].in_features, 7)
+        pairs, valid = body.encode_observation(self.obs)
+        captures = []
+        hook = body.team_attention.register_forward_pre_hook(
+            lambda module, args: captures.append(args[1].detach().clone()))
+        try:
+            self.model.joint_q(self.obs, self.action)
+        finally:
+            hook.remove()
+        selected = torch.nn.functional.one_hot(self.action, 4).flatten(1).bool() & valid
+        expected = (pairs+selected[..., None]*body.selected_embedding).masked_fill(~valid[..., None], 0)
+        torch.testing.assert_close(captures[0], expected)
+
+    def test_cached_coma_matches_brute_force(self):
+        with torch.no_grad():
+            expected = BeliefActorCritic.advantages(self.model, self.obs, self.action, self.probability)
+            actual = self.model.advantages(self.obs, self.action, self.probability)
+        torch.testing.assert_close(actual, expected)
+        self.obs['decision'][:, 1] = False
+        self.assertTrue((self.model.advantages(self.obs, self.action, self.probability)[:, 1] == 0).all())
+
+    def test_actor_and_q_updates_are_separate(self):
+        target = deepcopy(self.model).requires_grad_(False)
+        actor_parameters = list(self.model.actor_body.parameters())+list(self.model.actor_head.parameters())
+        critic_parameters = list(self.model.q_body.parameters())+list(self.model.q_head.parameters())
+        optimizers = (torch.optim.Adam(actor_parameters, lr=.001),
+                      torch.optim.Adam(critic_parameters, lr=.001))
+        old_logp = self.model.distribution(self.obs).log_prob(self.action).detach()
+        before = [p.detach().clone() for p in actor_parameters]
+        embedding_before = self.model.q_body.selected_embedding.detach().clone()
+        update_action_embedding_model(self.model, target, optimizers, self.obs, self.action,
+            old_logp, self.probability, torch.tensor([1., 2.]), 0, 1, 2, .001, .2)
+        for p, expected in zip(actor_parameters, before):
+            torch.testing.assert_close(p, expected, rtol=0, atol=0)
+        self.assertFalse(torch.equal(embedding_before, self.model.q_body.selected_embedding))
+        critic_before = [p.detach().clone() for p in critic_parameters]
+        update_action_embedding_model(self.model, target, optimizers, self.obs, self.action,
+            old_logp, self.probability, torch.tensor([1., 2.]), 1, 0, 2, .001, .2)
+        for p, expected in zip(critic_parameters, critic_before):
+            torch.testing.assert_close(p, expected, rtol=0, atol=0)
+        self.assertTrue(any(not torch.equal(p, expected) for p, expected in zip(actor_parameters, before)))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'q.pt'
+            save_belief_checkpoint(path, self.model, target, self.config, {}, optimizers)
+            loaded, _, payload = load_belief_checkpoint(path)
+            torch.testing.assert_close(loaded.joint_q(self.obs, self.action),
+                                       self.model.joint_q(self.obs, self.action))
+            self.assertIn('actor_optimizer_state_dict', payload)
+            self.assertIn('critic_optimizer_state_dict', payload)
+            self.assertFalse(payload['training_settings']['shared_optimizer'])
+
+    def test_training_loop_and_guarded_parallel_evaluation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)/'training'
+            model, _, _, steps = train_belief(self.config, 32, run, n_envs=2, rollout_steps=2,
+                epochs=1, critic_epochs=1, minibatch_size=2, eval_interval=0,
+                checkpoint_interval=10, critic_action_embedding=True, device='cpu')
+            self.assertGreaterEqual(steps, 32)
+            self.assertTrue((run/'checkpoint_0.pt').exists())
+            loaded, _, _ = load_belief_checkpoint(run/'latest.pt')
+            torch.testing.assert_close(loaded.actor_logits(self.obs), model.actor_logits(self.obs))
+            resolver = (GUARDED_EXPLORATION_RESOLVER,)
+            serial = evaluate_exploration(model, self.config, 2, 10000, workers=1, resolvers=resolver)
+            parallel = evaluate_exploration(model, self.config, 2, 10000, workers=2, resolvers=resolver)
+            self.assertEqual(serial, parallel)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -379,3 +379,20 @@ class ExplorationCOMAActorCritic(ExplorationPPOActorCritic):
     """Exploration actor with joint-action Q used by the COMA trainer."""
     architecture = 'polygon_exploration_coma'
     absolute_architecture = 'polygon_exploration_coma_absolute'
+
+
+class ExplorationActionEmbeddingCOMAActorCritic(ExplorationCOMAActorCritic):
+    """Same absolute actor as PPO; mark current choices just before team pooling."""
+    architecture = absolute_architecture = 'polygon_exploration_action_embedding_coma_absolute'
+
+    def __init__(self, hidden=64):
+        super().__init__(hidden, absolute_positions=True)
+        from .context_value import PolygonContextActionQBody
+        self.q_body = PolygonContextActionQBody(hidden)
+
+    @torch.no_grad()
+    def advantages(self, obs, actions, probabilities, sampled_returns=None):
+        return self.q_body.advantages(obs, actions, probabilities, self.q_head, sampled_returns)
+
+    def state_value(self, obs):
+        raise RuntimeError('COMA uses Q(s,a), not a separate state-value critic')

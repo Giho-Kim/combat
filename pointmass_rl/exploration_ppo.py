@@ -35,8 +35,12 @@ def _initialize_evaluation(config, hidden, weights, device, absolute_positions):
     torch.set_num_threads(1)
     _evaluation_config = config
     from .peer_critic import critic_options
-    _evaluation_model = ExplorationPPOActorCritic(hidden, absolute_positions=absolute_positions,
-                                                  **critic_options(weights))
+    if 'q_body.selected_embedding' in weights:
+        from .exploration import ExplorationActionEmbeddingCOMAActorCritic
+        _evaluation_model = ExplorationActionEmbeddingCOMAActorCritic(hidden)
+    else:
+        _evaluation_model = ExplorationPPOActorCritic(hidden, absolute_positions=absolute_positions,
+                                                      **critic_options(weights))
     _evaluation_model.load_state_dict({name: torch.from_numpy(value) for name, value in weights.items()})
     _evaluation_model.to(device).eval()
 
