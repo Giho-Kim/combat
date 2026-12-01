@@ -86,6 +86,24 @@ class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
             self.assertIn('critic_optimizer_state_dict', payload)
             self.assertFalse(payload['training_settings']['shared_optimizer'])
 
+    def test_kl_stop_preserves_actor_and_keeps_critic_training(self):
+        target = deepcopy(self.model).requires_grad_(False)
+        actor = list(self.model.actor_body.parameters())+list(self.model.actor_head.parameters())
+        critic = list(self.model.q_body.parameters())+list(self.model.q_head.parameters())
+        optimizers = (torch.optim.Adam(actor, lr=.0005), torch.optim.Adam(critic, lr=.0005))
+        old_logp = self.model.distribution(self.obs).log_prob(self.action).detach()-3.
+        before = [p.detach().clone() for p in actor]
+        q_before = self.model.q_body.selected_embedding.detach().clone()
+        metrics = update_action_embedding_model(self.model, target, optimizers, self.obs,
+            self.action, old_logp, self.probability, torch.tensor([1.,2.]),
+            5, 1, 2, .001, .2, target_kl=5.)
+        self.assertEqual(metrics['actor_early_stopped'], 1)
+        self.assertEqual(metrics['actor_optimizer_steps'], 0)
+        self.assertGreater(metrics['actor_stop_kl'], 5.)
+        self.assertFalse(torch.equal(q_before, self.model.q_body.selected_embedding))
+        for p, expected in zip(actor, before):
+            torch.testing.assert_close(p, expected, rtol=0, atol=0)
+
     def test_training_loop_and_guarded_parallel_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)/'training'

@@ -312,10 +312,10 @@ def _write_csv(path, rows):
 
 
 def update_model(model, target, optimizer, batch, action, old_logp, probs, returns,
-                 epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q'):
+                 epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q', target_kl=None):
     if isinstance(optimizer, tuple):
         return update_action_embedding_model(model, target, optimizer, batch, action, old_logp,
-            probs, returns, epochs, critic_epochs, width, entropy_coef, clip, coma_advantage)
+            probs, returns, epochs, critic_epochs, width, entropy_coef, clip, coma_advantage, target_kl)
     q_losses=[]
     size=len(action)
     device=action.device
@@ -360,12 +360,13 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
 
 def update_action_embedding_model(model, target, optimizers, batch, action, old_logp, probs,
                                   returns, epochs, critic_epochs, width, entropy_coef, clip,
-                                  coma_advantage='q'):
+                                  coma_advantage='q', target_kl=None):
     actor_optimizer, critic_optimizer = optimizers
     actor_parameters = list(model.actor_body.parameters())+list(model.actor_head.parameters())
     critic_parameters = list(model.q_body.parameters())+list(model.q_head.parameters())
     size, device = len(action), action.device
     q_losses, actor_losses, entropies = [], [], []
+    kls, actor_stopped, stop_kl = [], False, 0.
     for _ in range(critic_epochs):
         for ix in torch.randperm(size, device=device).split(width):
             loss = nn.functional.huber_loss(model.joint_q(subset(batch, ix), action[ix]), returns[ix], delta=10.)
@@ -383,13 +384,21 @@ def update_action_embedding_model(model, target, optimizers, batch, action, old_
         if len(chosen):
             advantage = (advantage-chosen.mean())/(chosen.std(unbiased=False)+1e-5)
     for _ in range(epochs):
+        if actor_stopped:
+            break
         for ix in torch.randperm(size, device=device).split(width):
             obs = subset(batch, ix)
             deciding = obs['decision']
             if not deciding.any():
                 continue
             distribution = model.distribution(obs)
-            ratio = (distribution.log_prob(action[ix])-old_logp[ix]).exp()
+            log_ratio = distribution.log_prob(action[ix])-old_logp[ix]
+            ratio = log_ratio.exp()
+            approx_kl = float((ratio-1-log_ratio)[deciding].mean().detach())
+            if target_kl is not None and (not np.isfinite(approx_kl) or approx_kl > target_kl):
+                actor_stopped, stop_kl = True, approx_kl
+                break
+            kls.append(approx_kl)
             surrogate = torch.minimum(ratio*advantage[ix], ratio.clamp(1-clip, 1+clip)*advantage[ix])
             entropy = distribution.entropy()[deciding].mean()
             loss = -surrogate[deciding].mean()-entropy_coef*entropy
@@ -403,7 +412,10 @@ def update_action_embedding_model(model, target, optimizers, batch, action, old_
     return dict(q_loss=float(np.mean(q_losses)) if q_losses else 0.,
         actor_loss=float(np.mean(actor_losses)) if actor_losses else 0.,
         entropy=float(np.mean(entropies)) if entropies else 0.,
-        decision_samples=int(batch['decision'].sum()))
+        decision_samples=int(batch['decision'].sum()),
+        approx_kl=float(np.mean(kls)) if kls else 0.,
+        actor_early_stopped=int(actor_stopped), actor_stop_kl=stop_kl,
+        actor_optimizer_steps=len(actor_losses))
 
 
 def train_belief(*args, env_workers=1, **kwargs):
@@ -417,13 +429,15 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
                  coma_advantage='q', eval_revisit_guard=False, device='cpu',
-                 critic_action_embedding=False, eval_workers=1, _env_pool=None):
+                 critic_action_embedding=False, eval_workers=1, target_kl=None, _env_pool=None):
     if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes,eval_workers)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
         raise ValueError('Invalid optimization or evaluation settings')
     if coma_advantage not in ('q','sampled_return'):
         raise ValueError('Invalid COMA advantage')
+    if target_kl is not None and (not critic_action_embedding or not np.isfinite(target_kl) or target_kl <= 0):
+        raise ValueError('target_kl requires action-embedding COMA and a finite positive value')
     device=resolve_device(device)
     torch.set_num_threads(1)
     torch.manual_seed(seed)
@@ -455,7 +469,7 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                   learning_rate=learning_rate,entropy_coef=entropy_coef,policy_clip=policy_clip,
                   coma_advantage=coma_advantage,eval_seed=eval_seed,eval_episodes=eval_episodes,
                   checkpoint_kind='weights/target/optimizer; not an exact environment/RNG resume')
-    metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers)
+    metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers, target_kl=target_kl)
     metadata.update(env_workers=_env_pool.workers,
         environment_execution='persistent_process_workers' if _env_pool.workers > 1 else 'serial')
 
@@ -531,7 +545,7 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
         batch={k:torch.cat([o[k] for o in stored]) for k in stored[0]}
         diagnostics=update_model(model,target,optimizer,batch,torch.cat(actions),torch.cat(logps),
                                  torch.cat(probabilities),torch.as_tensor(returns.flatten(), device=device),
-                                 epochs,critic_epochs,minibatch_size,entropy_coef,policy_clip,coma_advantage)
+                                 epochs,critic_epochs,minibatch_size,entropy_coef,policy_clip,coma_advantage,target_kl)
         metadata['agent_transitions']=completed
         update_rows.append(dict(agent_transitions=completed,**diagnostics))
         print(f'Update {completed}/{total_steps}: {diagnostics}',flush=True)
@@ -586,7 +600,8 @@ def command_train(args, config):
             eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
             device=getattr(args, 'device', 'auto'),
             critic_action_embedding=args.target_coma_critic == 'action_embedding',
-            eval_workers=args.eval_workers, env_workers=args.env_workers)
+            eval_workers=args.eval_workers, env_workers=args.env_workers,
+            target_kl=getattr(args, 'target_kl', None))
 
 
 def command_evaluate(args, config):

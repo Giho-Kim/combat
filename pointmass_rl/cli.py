@@ -281,7 +281,7 @@ def main():
     s.choices['train'].add_argument('--actor-learning-rate', type=float, default=None,
         help='Per-step Target Allocation actor learning rate; critic keeps --learning-rate (default: same rate)')
     s.choices['train'].add_argument('--target-kl', type=float, default=None,
-        help='Per-step Target Allocation: stop remaining actor updates when minibatch approximate KL exceeds this value (default: disabled)')
+        help='Allocation or action-embedding exploration COMA: stop remaining actor updates when minibatch approximate KL exceeds this value (default: disabled)')
     s.choices['train'].add_argument('--minibatch-size', type=int, default=None)
     s.choices['train'].add_argument('--entropy-coef', type=float, default=.01)
     s.choices['train'].add_argument('--gamma', type=float, default=None)
