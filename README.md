@@ -77,6 +77,13 @@ bash scripts/train_target_allocation_coma.sh
 
 새 터미널에서는 `conda activate pointmass-rl`로 환경을 다시 활성화하고 저장소 폴더로 이동합니다. 스크립트는 해당 Conda 환경의 `python`을 사용합니다.
 
+탐색 PPO·COMA는 초기 0스텝과 이후 100,000 드론 transition 간격으로, 해당 기준을 넘은 업데이트가 끝났을 때 평가합니다. Score 적용/미적용을 동일한 고정 30개 시드에서 각각 평가하며, 체크포인트 저장 간격은 500,000 transition입니다. 평가 로그와 `training_evaluations.csv`에는 다음 보조지표도 저장합니다. 두 값 모두 에피소드별 비율을 계산한 뒤 30개 에피소드를 동일하게 평균합니다.
+
+| 지표 | 의미 |
+|---|---|
+| `transit_switch_rate` | 이미 구역으로 이동 중인 재선택 중, 실제로 다른 구역을 고른 비율. 같은 구역 유지 선택도 분모에 포함하며 해당 선택이 없으면 0입니다. |
+| `sweep_time_fraction` | 전체 활성 드론 활동 시간 중 구역 탐색 단계가 차지한 비율. 각 스텝 시작 시 첫 탐색 경유점에 도착했는지를 기준으로 계산합니다. |
+
 ## Target Allocation
 
 Actor는 드론–후보 작업 지점 쌍마다 동료 정보를 조회하는 peer attention을 두 번 적용하고 후보별 점수를 출력합니다. Critic은 드론–작업 지점 관계를 양방향으로 전달하는 graph network이며, 공동 행동의 Q값으로 counterfactual advantage를 계산합니다. 드론·작업 지점 수가 달라도 같은 가중치를 사용합니다. 평가에서는 score resolver로 작업 지점의 남은 수용량에 맞춰 선택을 조정합니다.
@@ -145,11 +152,11 @@ python -m pointmass_rl evaluate --mode belief --model runs/belief_exploration_de
 
 스크립트의 기본 장치는 `DEVICE=cuda`입니다. CUDA가 없으면 오류로 종료하며, CPU 실행은 `DEVICE=cpu`, GPU가 있을 때 자동 선택은 `DEVICE=auto`로 지정합니다. 시작 로그에 사용 장치를 출력하고 체크포인트 metadata에도 저장합니다.
 
-학습 중 평가는 기본 `EVAL_WORKERS=4`개의 프로세스로 실행합니다. 비교는 `none`과 `score_time_limit` 두 가지입니다. 후자는 현재 방향·속도·선회 반경과 실제 Dubins/lawnmower 경로를 사용해 구역 경계에 처음 진입할 step을 계산하고, 남은 시간 안에 진입 가능한 후보에 score resolver를 적용합니다. 전체 탐색 완료 시간은 요구하지 않으며, score 재배정도 같은 시간 필터를 따릅니다. 진행 중인 탐색은 유지하고, 진입 가능한 후보가 전혀 없으면 idle 행동이 없으므로 기존 선택지를 유지합니다. 학습 시 행동 선택에는 resolver를 적용하지 않습니다.
+학습 중 평가는 기본 `EVAL_WORKERS=8`개의 프로세스로 실행합니다. 초기 0스텝과 이후 100,000 드론 transition 기준을 넘은 업데이트가 끝날 때, 고정 시드 10000–10029를 사용해 `none`과 `score`를 각각 30에피소드 평가합니다. `score`는 작업 중인 드론의 선택을 유지하면서 후보 구역의 중복 배정을 조정합니다. 시간 진입 마스크와 revisit guard는 적용하지 않으며, 훈련에는 score resolver도 적용하지 않습니다.
 
-각 평가 방식의 에피소드를 워커에 분배하고 기존 seed·에피소드 순서로 집계합니다. 워커별 모델 추론은 학습과 같은 장치를 사용하고, 환경·belief는 각 워커의 CPU에서 계산합니다. `EVAL_WORKERS=1`은 순차 평가이며, CLI 옵션은 `--eval-workers`입니다. `best.pt`는 `score_time_limit` 평가 점수 기준으로 선택합니다. 탐색 모델의 별도 `evaluate` 명령도 `none`과 `score_time_limit`만 비교합니다.
+각 평가 방식의 에피소드를 워커에 분배하고 기존 seed·에피소드 순서로 집계합니다. 워커별 모델 추론은 학습과 같은 장치를 사용하고, 환경·belief는 각 워커의 CPU에서 계산합니다. `EVAL_WORKERS=1`은 순차 평가이며, CLI 옵션은 `--eval-workers`입니다. `best.pt`는 `score` 평가 점수 기준으로 선택합니다. 탐색 모델의 별도 `evaluate` 명령도 `none`과 `score`를 비교합니다.
 
-런 스크립트는 매번 두 평가 방식에 전체 시드를 사용합니다. 필요하면 `EVAL_SCREEN_EPISODES`로 중간 체크포인트 선별을 켤 수 있습니다.
+평가 로그와 `training_evaluations.csv`에는 리턴·발견률과 함께 `transit_switch_rate`(이동 중 목표 구역 변경률), `sweep_time_fraction`(활성 드론 시간 중 탐색 단계 비율)을 기록합니다.
 
 학습 없이 구역을 배정하는 `--belief-lookahead`도 실행할 수 있습니다. 현재 belief에서 후보를 추리고, 실제 이동 경로와 센서 모델로 두 구역을 연속 탐색했을 때의 기대 최초 발견 가치를 계산합니다. 첫 구역에서 이미 발견할 것으로 예상되는 가치는 둘째 구역에서 중복 집계하지 않습니다. 점수가 가장 높은 계획의 첫 구역을 배정하고, 다음 선택 때 실제 관측으로 갱신된 belief를 사용해 다시 계획합니다.
 

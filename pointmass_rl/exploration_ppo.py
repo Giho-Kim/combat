@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from .belief_policy import stack_observations
-from .belief_training import (GUARDED_EXPLORATION_RESOLVER, _write_csv, evaluate_belief,
+from .belief_training import (EXPLORATION_EVAL_METRICS, GUARDED_EXPLORATION_RESOLVER, _write_csv, evaluate_belief,
                               save_belief_checkpoint, summarize_belief_rows)
 from .env import final_mission_action
 from .exploration import ExplorationPPOActorCritic, PolygonExplorationWorld
@@ -354,6 +354,7 @@ def _train_exploration_ppo(config, total_steps, out, seed=7, n_envs=8, rollout_d
         entropy_coef=entropy_coef, policy_clip=policy_clip, eval_seed=eval_seed, eval_episodes=eval_episodes,
         eval_workers=eval_workers, eval_screen_episodes=min(eval_screen_episodes, eval_episodes),
         evaluation_policies=list(eval_resolvers), best_policy=best_policy,
+        evaluation_auxiliary_metrics=EXPLORATION_EVAL_METRICS.copy(),
         deadline_filter=('first physical entry along Dubins/lawnmower route'
                          if eval_revisit_guard else 'disabled; score resolver only'),
         return_target='full-episode Monte Carlo; physical-step discount; no GAE or Q bootstrap',

@@ -24,6 +24,31 @@ from .minibatches import split_minibatches
 
 
 GUARDED_EXPLORATION_RESOLVER = 'score_time_limit_revisit_guard'
+EXPLORATION_EVAL_METRICS = dict(
+    transit_switch_rate='changed region / decisions while already approaching a region; zero when none',
+    sweep_time_fraction='active drone-steps in sweep phase / all active drone-steps; phase at step start')
+
+
+class ExplorationEvaluationStats:
+    """Observe executed choices and controller phases without changing the policy."""
+    def __init__(self):
+        self.transit_decisions = self.switches = self.active_steps = self.sweep_steps = 0
+
+    def record(self, world, decision, action):
+        for agent in np.flatnonzero(world._world.agent_active):
+            self.active_steps += 1
+            nav = world.navigation[agent]
+            if nav is None:
+                continue
+            if nav['index'] > 0:
+                self.sweep_steps += 1
+            elif decision[agent]:
+                self.transit_decisions += 1
+                self.switches += int(action[agent] != nav['component'])
+
+    def metrics(self):
+        return dict(transit_switch_rate=self.switches/max(1,self.transit_decisions),
+                    sweep_time_fraction=self.sweep_steps/max(1,self.active_steps))
 
 
 def make_world(config):
@@ -286,7 +311,10 @@ def evaluate_belief(model, config, episodes=30, seed=10000, resolver='none', bas
                             and config.belief_representation == 'gaussian_uniform'
                             and (baseline is None or planner is not None))
         one_hot = np.eye(obs['mask'].shape[1], dtype=np.float32)
+        stats = ExplorationEvaluationStats() if config.belief_exploration_only else None
         while not world.done:
+            if stats is not None:
+                decision = world.action_mask()[1] if obs is None else obs['decision']
             if fast_exploration and (obs is None or not obs['decision'].any()):
                 mask = world.action_mask()[0] if obs is None else obs['mask']
                 action = mask.argmax(axis=1)
@@ -302,6 +330,8 @@ def evaluate_belief(model, config, episodes=30, seed=10000, resolver='none', bas
                                              candidate_mask=candidate_mask)
                 if guard is not None:
                     guard.apply(world, obs['decision'], candidate_mask, action, prob)
+            if stats is not None:
+                stats.record(world,decision,action)
             if fast_exploration:
                 obs, _, _, _, metrics = world.step(final_mission_action(action), prob, decisions_only=True)
             else:
@@ -310,12 +340,15 @@ def evaluate_belief(model, config, episodes=30, seed=10000, resolver='none', bas
                 replay_frames.append(frame(world,obs,action))
         if guard is not None:
             metrics['interventions'] = guard.interventions
+        if stats is not None:
+            metrics.update(stats.metrics())
         rows.append(dict(seed=seed+episode,**metrics))
     return summarize_belief_rows(rows),rows
 
 
 def summarize_belief_rows(rows):
     keys=('team_return','discounted_team_return','mission_success','discovery_fraction','discovered_objects')
+    keys += tuple(key for key in EXPLORATION_EVAL_METRICS if rows and all(key in r for r in rows))
     return {key:float(np.mean([r[key] for r in rows])) for key in keys}
 
 
@@ -520,6 +553,8 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                    else eval_resolvers[0])
     metadata['evaluation_policies'] = list(eval_resolvers)
     metadata['best_policy'] = best_policy
+    if config.belief_exploration_only:
+        metadata['evaluation_auxiliary_metrics'] = EXPLORATION_EVAL_METRICS.copy()
 
     def evaluate_at_current():
         nonlocal best

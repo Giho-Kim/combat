@@ -6,7 +6,7 @@ export MKL_NUM_THREADS="${BLAS_THREADS:-1}"
 export OMP_NUM_THREADS="${BLAS_THREADS:-1}"
 export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Usage: bash scripts/train_belief_exploration_coma.sh [agent_transitions] [new_output_directory]
-# Same-candidate peer attention; selected-pair embedding Q and COMA advantages.
+# Peer-attention actor; selected-pair marking before global critic self-attention.
 # Collect 8 environments x 1500 physics steps per update.
 # Simulation workers stay at 8; actor loss still uses decision samples only.
 # Reselect every approach step, retaining unchanged choices as actor samples.
@@ -26,6 +26,6 @@ exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
   --entropy-coef "${ENTROPY_COEF:-0.001}" --policy-clip "${POLICY_CLIP:-0.2}" \
   --coma-advantage q --target-kl 5 \
   --exploration-checkpoint-interval "${CHECKPOINT_INTERVAL:-500000}" \
-  --eval-interval "${EVAL_INTERVAL:-500000}" \
+  --eval-interval "${EVAL_INTERVAL:-100000}" \
   --eval-workers "${EVAL_WORKERS:-8}" \
   --eval-episodes "${EVAL_EPISODES:-30}" --eval-seed "${EVAL_SEED:-10000}"

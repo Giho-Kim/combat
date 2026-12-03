@@ -150,6 +150,9 @@ class ExplorationPPOTests(unittest.TestCase):
         self.assertEqual(serial, parallel)
         self.assertEqual(list(parallel), ['none', 'score'])
         for summary, rows in parallel.values():
+            for key in ('transit_switch_rate','sweep_time_fraction'):
+                self.assertTrue(all(0. <= row[key] <= 1. for row in rows))
+                self.assertAlmostEqual(summary[key],np.mean([row[key] for row in rows]))
             self.assertEqual([row['seed'] for row in rows], [10000, 10001, 10002])
             self.assertEqual(len(rows), 3)
             self.assertTrue(all(np.isfinite(value) for value in summary.values()))
