@@ -12,7 +12,7 @@
   "belief_search_margin": 10.0,
   "belief_initial_intel": true,
   "belief_representation": "gaussian_uniform",
-  "belief_background_mass": 1.0,
+  "belief_background_mass": 5.0,
   "belief_background_redistribute": true,
   "belief_background_update": "likelihood",
   "belief_report_association": "hard",
