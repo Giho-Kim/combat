@@ -110,13 +110,22 @@ class ExplorationPPOTests(unittest.TestCase):
                 eval_episodes=1, eval_workers=1, device='cpu')
             self.assertEqual(steps, 6)  # Finish the episode despite the requested budget.
             self.assertEqual(len(episodes), 1)
-            self.assertEqual([row['policy'] for row in evaluations], ['none', 'score_time_limit'])
+            self.assertEqual([row['policy'] for row in evaluations], ['none', 'score']*2)
+            self.assertEqual([row['agent_transitions'] for row in evaluations], [0,0,6,6])
+            self.assertTrue((Path(directory)/'checkpoint_0.pt').exists())
             _, _, best = load_belief_checkpoint(Path(directory)/'best.pt')
-            self.assertEqual(best['metadata']['best_policy'], 'score_time_limit')
+            self.assertEqual(best['metadata']['best_policy'], 'score')
             loaded, restored_config, payload = load_belief_checkpoint(Path(directory)/'exploration_ppo.pt')
             self.assertEqual(restored_config, config)
             self.assertEqual(payload['architecture'], 'polygon_exploration_decision_ppo_absolute')
-            self.assertIn('Monte Carlo', payload['training_settings']['update'])
+            self.assertIn('GAE', payload['training_settings']['update'])
+            self.assertEqual(payload['training_settings']['gae_lambda'],.97)
+            self.assertEqual(payload['training_settings']['critic_samples'],'all_valid_team_states')
+            self.assertFalse(payload['training_settings']['shared_optimizer'])
+            self.assertTrue(payload['training_settings']['critic_before_actor'])
+            self.assertEqual(payload['training_settings']['max_grad_norm'],10.)
+            self.assertIn('actor_optimizer_state_dict',payload)
+            self.assertIn('critic_optimizer_state_dict',payload)
             obs = PolygonExplorationWorld(config).reset(7)
             batch = stack_observations([obs])
             torch.testing.assert_close(loaded.actor_logits(batch), model.actor_logits(batch))
@@ -130,7 +139,7 @@ class ExplorationPPOTests(unittest.TestCase):
             command_evaluate(SimpleNamespace(model=str(Path(directory)/'exploration_ppo.pt'),
                 episodes=1, seed=10000, out=str(evaluation_out)), config)
             summary = json.loads((evaluation_out/'summary.json').read_text())
-            self.assertEqual(list(summary['summaries']), ['none', 'score_time_limit'])
+            self.assertEqual(list(summary['summaries']), ['none', 'score'])
 
     def test_parallel_evaluation_preserves_serial_metrics_seeds_and_order(self):
         torch.manual_seed(7)
@@ -139,7 +148,7 @@ class ExplorationPPOTests(unittest.TestCase):
         serial = evaluate_exploration(model, config, episodes=3, seed=10000, workers=1)
         parallel = evaluate_exploration(model, config, episodes=3, seed=10000, workers=2)
         self.assertEqual(serial, parallel)
-        self.assertEqual(list(parallel), ['none', 'score_time_limit'])
+        self.assertEqual(list(parallel), ['none', 'score'])
         for summary, rows in parallel.values():
             self.assertEqual([row['seed'] for row in rows], [10000, 10001, 10002])
             self.assertEqual(len(rows), 3)

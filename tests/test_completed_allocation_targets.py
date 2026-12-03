@@ -5,7 +5,7 @@ import torch
 
 from pointmass_rl.context_value import ContextActionQBody
 from pointmass_rl.env import Config, World
-from pointmass_rl.final_mission_ppo import DecisionSchedule, _model_critic_state, _model_observation
+from pointmass_rl.final_mission_ppo import DecisionSchedule, _model_critic_state, _model_observation, allocated_actions
 from pointmass_rl.final_mission_target_actor import (
     TargetAllocationActorCritic, TargetAllocationValueActorCritic,
 )
@@ -82,6 +82,14 @@ class CompletedAllocationTargetTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(value).all())
             value.sum().backward()
             self.assertTrue(all(torch.isfinite(p.grad).all() for p in body.parameters() if p.grad is not None))
+
+    def test_all_completed_fallback_is_not_an_actor_training_decision(self):
+        self.world.target_work_units[:]=0
+        self.world.target_completed[:]=True
+        for model in (self.value,self.q):
+            _,traces=allocated_actions(model,[self.world],[self.schedule])
+            self.assertFalse(traces[0]['decision'].any())
+            self.assertTrue(torch.isfinite(torch.tensor(traces[0]['logp'])).all())
 
 
 if __name__ == '__main__':

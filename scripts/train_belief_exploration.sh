@@ -10,27 +10,23 @@ export BLIS_NUM_THREADS="${BLAS_THREADS:-1}"
 # Actor inputs use absolute map positions and both previous intent channels.
 # PPO critic uses same-candidate peer attention and one learnable team pooling query.
 # Default config accumulates sensor miss likelihoods over the full search map.
-# ROLLOUT_DECISIONS counts polygon selections, not physics steps. Each collection
-# finishes complete episode waves with frozen weights; the budget may overshoot.
-exploration_args=()
-if [[ "${EVERY_STEP:-0}" == "1" ]]; then
-  exploration_args+=(--exploration-every-step)
-fi
+# Collect one horizon per environment. Every approach step is an actor sample,
+# including unchanged destinations; lock the choice throughout the region sweep.
 exec "${PYTHON_BIN:-python}" -u -m pointmass_rl train \
-  --mode belief --algorithm target_allocation --exploration-ppo "${exploration_args[@]}" \
+  --mode belief --algorithm target_allocation --exploration-ppo --exploration-physics-rollout \
   --device "${DEVICE:-cuda}" \
   --config "${CONFIG:-configs/belief_exploration.json}" \
+  --gamma 1.0 --gae-lambda 0.97 \
   --steps "${1:-10000000}" --out "${2:-runs/belief_exploration_context_ppo}" \
   --seed "${SEED:-7}" --n-envs "${N_ENVS:-8}" \
   --env-workers "${ENV_WORKERS:-8}" \
-  --rollout-steps "${ROLLOUT_DECISIONS:-64}" \
-  --epochs "${EPOCHS:-4}" --critic-epochs "${CRITIC_EPOCHS:-4}" \
-  --minibatch-size "${MINIBATCH_SIZE:-32}" \
+  --exploration-transit-reselect-seconds "${TRANSIT_RESELECT_SECONDS:-1}" \
+  --rollout-steps "${ROLLOUT_STEPS:-1500}" \
+  --epochs "${EPOCHS:-5}" --critic-epochs "${CRITIC_EPOCHS:-10}" \
+  --num-minibatches "${NUM_MINIBATCHES:-32}" --target-kl 5 \
   --learning-rate "${LEARNING_RATE:-0.0005}" \
   --entropy-coef "${ENTROPY_COEF:-0.001}" --policy-clip "${POLICY_CLIP:-0.2}" \
   --exploration-checkpoint-interval "${CHECKPOINT_INTERVAL:-500000}" \
   --eval-interval "${EVAL_INTERVAL:-500000}" \
-  --eval-revisit-guard \
   --eval-workers "${EVAL_WORKERS:-8}" \
-  --eval-screen-episodes "${EVAL_SCREEN_EPISODES:-0}" \
-  --eval-episodes "${EVAL_EPISODES:-10}" --eval-seed "${EVAL_SEED:-10000}"
+  --eval-episodes "${EVAL_EPISODES:-30}" --eval-seed "${EVAL_SEED:-10000}"

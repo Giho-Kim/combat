@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -104,6 +105,80 @@ class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
         for p, expected in zip(actor, before):
             torch.testing.assert_close(p, expected, rtol=0, atol=0)
 
+    def test_actor_minibatches_count_individual_drone_choices(self):
+        self.obs['decision'][:] = False
+        self.obs['decision'][0, :1] = True
+        self.obs['decision'][1, :3] = True
+        actor = list(self.model.actor_body.parameters())+list(self.model.actor_head.parameters())
+        critic = list(self.model.q_body.parameters())+list(self.model.q_head.parameters())
+        optimizers = (torch.optim.Adam(actor, lr=.0005), torch.optim.Adam(critic, lr=.0005))
+        target = deepcopy(self.model).requires_grad_(False)
+        for width, count, expected_steps in ((1, None, 4), (32, 3, 3)):
+            distribution = self.model.distribution(self.obs)
+            result = update_action_embedding_model(self.model, target, optimizers, self.obs,
+                self.action, distribution.log_prob(self.action).detach(),
+                distribution.probs.detach(), torch.tensor([1., 2.]),
+                1, 0, width, .001, .2, num_minibatches=count)
+            self.assertEqual(result['decision_samples'], 4)
+            self.assertEqual(result['actor_optimizer_steps'], expected_steps)
+
+    def test_drone_minibatch_gradient_matches_mean_of_all_valid_choices(self):
+        # Unequal decision counts and >32 choices exercise weighted accumulation.
+        batch = {key: value[torch.arange(16) % 2].clone() for key, value in self.obs.items()}
+        batch['time'] = torch.linspace(0., 1., 16).reshape_as(batch['time'])
+        batch['decision'] = torch.arange(5)[None] <= torch.arange(16)[:, None] % 5
+        self.assertGreater(int(batch['decision'].sum()), 32)
+        actions = self.action[torch.arange(16) % 2]
+        reference = deepcopy(self.model)
+        target = deepcopy(self.model).requires_grad_(False)
+        actor = list(self.model.actor_body.parameters())+list(self.model.actor_head.parameters())
+        critic = list(self.model.q_body.parameters())+list(self.model.q_head.parameters())
+        reference_actor = list(reference.actor_body.parameters())+list(reference.actor_head.parameters())
+        optimizers = (torch.optim.SGD(actor, lr=.01), torch.optim.SGD(critic, lr=.01))
+        ref_optimizer = torch.optim.SGD(reference_actor, lr=.01)
+        distribution = self.model.distribution(batch)
+        old_logp, probs = distribution.log_prob(actions).detach(), distribution.probs.detach()
+
+        def advantage(obs, *args):
+            return obs['time'].reshape(-1, 1)+torch.arange(5, dtype=torch.float32)
+
+        raw = advantage(batch)
+        valid = batch['decision']
+        normalized = (raw-raw[valid].mean())/(raw[valid].std(unbiased=False)+1e-5)
+        dist = reference.distribution(batch)
+        ratio = (dist.log_prob(actions)-old_logp).exp()
+        loss = -(ratio*normalized)[valid].mean()-.001*dist.entropy()[valid].mean()
+        ref_optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(reference_actor, 10.)
+        ref_optimizer.step()
+        with patch.object(self.model, 'advantages', side_effect=advantage):
+            result = update_action_embedding_model(self.model, target, optimizers, batch,
+                actions, old_logp, probs, torch.zeros(16), 1, 0, 32, .001, .2,
+                target_kl=5., num_minibatches=1)
+        self.assertEqual(result['actor_optimizer_steps'], 1)
+        self.assertAlmostEqual(result['actor_loss'], float(loss.detach()), places=6)
+        for actual, expected in zip(actor, reference_actor):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+
+    def test_no_decision_samples_still_fit_critic(self):
+        self.obs['decision'][:] = False
+        actor = list(self.model.actor_body.parameters())+list(self.model.actor_head.parameters())
+        critic = list(self.model.q_body.parameters())+list(self.model.q_head.parameters())
+        optimizers = (torch.optim.Adam(actor, lr=.0005), torch.optim.Adam(critic, lr=.0005))
+        target = deepcopy(self.model).requires_grad_(False)
+        before = [p.detach().clone() for p in actor]
+        q_before = self.model.q_body.selected_embedding.detach().clone()
+        distribution = self.model.distribution(self.obs)
+        result = update_action_embedding_model(self.model, target, optimizers, self.obs,
+            self.action, distribution.log_prob(self.action).detach(), distribution.probs.detach(),
+            torch.tensor([1., 2.]), 5, 1, 2, .001, .2, num_minibatches=32)
+        self.assertEqual(result['actor_optimizer_steps'], 0)
+        self.assertEqual(result['decision_samples'], 0)
+        self.assertFalse(torch.equal(q_before, self.model.q_body.selected_embedding))
+        for actual, expected in zip(actor, before):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_training_loop_and_guarded_parallel_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)/'training'
@@ -118,6 +193,22 @@ class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
             serial = evaluate_exploration(model, self.config, 2, 10000, workers=1, resolvers=resolver)
             parallel = evaluate_exploration(model, self.config, 2, 10000, workers=2, resolvers=resolver)
             self.assertEqual(serial, parallel)
+
+    def test_initial_evaluation_compares_score_only_and_no_resolver(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(PolygonExplorationWorld, 'entry_deadline_mask',
+                             side_effect=AssertionError('No evaluation time mask')), \
+                patch('pointmass_rl.belief_training.ExplorationRevisitGuard',
+                      side_effect=AssertionError('No evaluation revisit guard')):
+            _, _, rows, _ = train_belief(self.config, 1, directory, n_envs=1,
+                rollout_steps=1, epochs=1, critic_epochs=1, minibatch_size=2,
+                eval_interval=100, eval_episodes=1, eval_workers=1,
+                critic_action_embedding=True, device='cpu')
+            self.assertEqual([(row['agent_transitions'],row['policy']) for row in rows],
+                             [(0,'none'),(0,'score')])
+            _, _, payload = load_belief_checkpoint(Path(directory)/'best.pt')
+            self.assertEqual(payload['metadata']['best_policy'],'score')
+            self.assertEqual(payload['metadata']['evaluation_policies'],['none','score'])
 
 
 if __name__ == '__main__':

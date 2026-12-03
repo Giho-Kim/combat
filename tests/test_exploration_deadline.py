@@ -83,6 +83,8 @@ class ExplorationDeadlineTests(unittest.TestCase):
         np.testing.assert_array_equal(world.entry_deadline_mask(), world.action_mask()[0])
         world._world.t = 0
         world.step(final_mission_action(np.array([0, 1])))
+        for nav in world.navigation:
+            nav['index'] = 1  # Sweep started; approach alone no longer locks choices.
         world._world.t = world.c.horizon-1
         with patch.object(world, 'polygon_entry_steps', side_effect=AssertionError('Do not interrupt locked sweeps')):
             np.testing.assert_array_equal(world.entry_deadline_mask(), world.action_mask()[0])

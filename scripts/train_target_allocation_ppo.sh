@@ -16,9 +16,10 @@ exec "${PYTHON_BIN:-python}" -m pointmass_rl train \
   --device "${DEVICE:-cuda}" --mode known --algorithm target_allocation \
   --config "${CONFIG:-configs/target_allocation_semicircle_random_drones.json}" --target-critic value \
   --steps "$steps" --out "$out" --seed "${SEED:-7}" \
-  --gamma 1.0 --gae-lambda 0.97 --n-envs "${N_ENVS:-32}" --rollout-steps "${ROLLOUT_STEPS:-200}" \
+  --gamma 1.0 --gae-lambda 0.97 --n-envs "${N_ENVS:-8}" --rollout-steps "${ROLLOUT_STEPS:-300}" \
   --env-workers "${ENV_WORKERS:-8}" --eval-workers "${EVAL_WORKERS:-8}" \
-  --epochs "${EPOCHS:-10}" --minibatch-size "${MINIBATCH_SIZE:-256}" \
-  --entropy-coef "${ENTROPY_COEF:-0.001}" --actor-samples all --decision-interval 1 \
+  --epochs "${EPOCHS:-5}" --critic-epochs "${CRITIC_EPOCHS:-10}" \
+  --num-minibatches "${NUM_MINIBATCHES:-32}" --target-kl 5 \
+  --entropy-coef "${ENTROPY_COEF:-0.001}" --actor-samples all --actor-decision-minibatches --decision-interval 1 \
   --checkpoint-interval 500000 --eval-interval "${EVAL_INTERVAL:-500000}" \
   --eval-episodes "${EVAL_EPISODES:-30}" --eval-seed 10000

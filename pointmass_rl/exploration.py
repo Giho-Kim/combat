@@ -297,7 +297,8 @@ class ExplorationActorCritic(BeliefActorCritic):
             raise ValueError('Polygon exploration uses continuous Gaussian/uniform belief')
         self.hidden, self.features = hidden, features
         self.actor_body = AttentionActorBody(hidden, time_embedding=False,
-            query_width=features+DRONE_FEATURES+1, peer_width=DRONE_FEATURES+2, time_index=features)
+            query_width=features+DRONE_FEATURES+1, peer_width=DRONE_FEATURES+2, time_index=features,
+            candidate_attention=True)
         self.actor_head = nn.Linear(hidden, 1)
         nn.init.orthogonal_(self.actor_head.weight, gain=.01)
         nn.init.zeros_(self.actor_head.bias)
@@ -333,7 +334,8 @@ class ExplorationActorCritic(BeliefActorCritic):
             obs['previous_choice'].transpose(1, 2)[:, None, :, :, None].expand(b, n, k, n, 1)), -1)
         mask = (obs['active'][:, None, None, :] & obs['valid'][:, None, :, None]
                 & ~torch.eye(n, dtype=torch.bool, device=d.device)[None, :, None, :])
-        return self.actor_body(query, peers, mask)
+        valid = obs['active'][:, :, None] & obs['valid'][:, None, :]
+        return self.actor_body(query, peers, mask, candidate_mask=valid)
 
     def joint_q(self, obs, action, detach_encoder=False):
         # Actor and critic encoders are separate, as in the reference policy.
@@ -359,7 +361,8 @@ class ExplorationPPOActorCritic(ExplorationActorCritic):
         if absolute_positions:
             self.architecture = self.absolute_architecture
             self.actor_body = AttentionActorBody(hidden, time_embedding=False,
-                query_width=GAUSSIAN_FEATURES-2+1+7, peer_width=7, time_index=GAUSSIAN_FEATURES-2)
+                query_width=GAUSSIAN_FEATURES-2+1+7, peer_width=7, time_index=GAUSSIAN_FEATURES-2,
+                candidate_attention=True)
 
     def actor_features(self, obs):
         if not self.absolute_positions:
@@ -380,7 +383,8 @@ class ExplorationPPOActorCritic(ExplorationActorCritic):
         peers = state.transpose(1, 2)[:, None].expand(-1, n, -1, -1, -1)
         mask = (obs['active'][:, None, None, :] & obs['valid'][:, None, :, None]
                 & ~torch.eye(n, dtype=torch.bool, device=drones.device)[None, :, None, :])
-        return self.actor_body(query, peers, mask)
+        valid = obs['active'][:, :, None] & obs['valid'][:, None, :]
+        return self.actor_body(query, peers, mask, candidate_mask=valid)
 
     def state_value(self, obs):
         # Previous intentions are observed state; the newly sampled action is not.

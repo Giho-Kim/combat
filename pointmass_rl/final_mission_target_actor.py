@@ -326,7 +326,7 @@ class TargetAllocationActorCritic(RelationalCriticBase):
         self.relative_actor_coordinates = not actor_absolute_positions
         self.actor_body = AttentionActorBody(hidden,
             time_embedding=False if actor_absolute_positions else actor_time_embedding,
-            query_width=14 if actor_absolute_positions else 13)
+            query_width=14 if actor_absolute_positions else 13, candidate_attention=True)
 
     def actor_logits(self, obs, *, n_agents=None, n_targets=None):
         features = self.actor_features(obs, n_agents=n_agents, n_targets=n_targets)
@@ -366,7 +366,8 @@ class TargetAllocationActorCritic(RelationalCriticBase):
             peers = physical.unsqueeze(-3).expand(*obs.shape[:-1], t, n, 5)
             peers = torch.cat((peers, previous.unsqueeze(-1), probability.unsqueeze(-1)), -1)
             mask = intent_mask & (identity < .5).unsqueeze(-2)
-            return self.actor_body(query, peers, mask).masked_fill(~valid_target.unsqueeze(-1), 0)
+            candidate_mask = valid_target & (alive & (identity > .5)).any(-1, keepdim=True)
+            return self.actor_body(query, peers, mask, candidate_mask=candidate_mask).masked_fill(~valid_target.unsqueeze(-1), 0)
 
         idle = drones[..., 2:3] * (1 - drones[..., 3:4])
         own = (torch.cat((drones[..., 2:3], idle, velocity), -1) * identity.unsqueeze(-1)).sum(-2)
@@ -377,7 +378,8 @@ class TargetAllocationActorCritic(RelationalCriticBase):
             *obs.shape[:-1], t, n, 5)
         peer = torch.cat((peer, probability.unsqueeze(-1), previous.unsqueeze(-1)), -1)
         mask = intent_mask & (identity < .5).unsqueeze(-2)
-        return self.actor_body(query, peer, mask).masked_fill(~valid_target.unsqueeze(-1), 0)
+        candidate_mask = valid_target & (alive & (identity > .5)).any(-1, keepdim=True)
+        return self.actor_body(query, peer, mask, candidate_mask=candidate_mask).masked_fill(~valid_target.unsqueeze(-1), 0)
 
 
 class TargetAllocationValueActorCritic(TargetScoringBase):
@@ -398,7 +400,7 @@ class TargetAllocationValueActorCritic(TargetScoringBase):
         self.actor_absolute_positions = actor_absolute_positions
         self.relative_actor_coordinates = not actor_absolute_positions
         self.actor_body = AttentionActorBody(hidden, time_embedding=False,
-            query_width=14 if actor_absolute_positions else 13)
+            query_width=14 if actor_absolute_positions else 13, candidate_attention=True)
         self.state_dim = 1+6*n_agents+6*n_targets+2*n_agents*n_targets
         self.critic_body = ContextValueBody(hidden, team_attention_pool=team_attention_pool)
 

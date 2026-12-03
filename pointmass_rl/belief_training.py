@@ -20,6 +20,7 @@ from .gaussian_belief import GAUSSIAN_FEATURES
 from .belief_policy import BeliefActorCritic, choose_action, stack_observations, subset
 from .env import Config, final_mission_action
 from .final_mission_ppo import _td_lambda_returns, resolve_device
+from .minibatches import split_minibatches
 
 
 GUARDED_EXPLORATION_RESOLVER = 'score_time_limit_revisit_guard'
@@ -75,6 +76,7 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
             'absolute_candidate_and_drone_in_pair_tokens' if getattr(model.q_body, 'peer_attention', False) else
             ('absolute_target_xy_drone_xy' if model.q_body.absolute_positions else 'relative_xy'))
     if isinstance(optimizer, tuple):
+        payload['training_settings']['shared_optimizer'] = False
         payload['actor_optimizer_state_dict'] = optimizer[0].state_dict()
         payload['critic_optimizer_state_dict'] = optimizer[1].state_dict()
     elif optimizer is not None:
@@ -141,6 +143,18 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
             update='fit Q first; freeze COMA advantages; PPO actor update with separate optimizer',
             actor_advantage='Q(s,a)-sum_a_i pi_old(a_i|o_i)Q(s,(a_-i,a_i))',
             q_target='sampled_SARSA_TD_lambda_return', discount='physical-step gamma')
+    payload['training_settings']['actor_candidate_self_attention'] = (
+        getattr(getattr(model, 'actor_body', None), 'candidate_context', None) is not None)
+    for key in ('num_minibatches','target_kl','rollout_physics_steps','actor_minibatch_unit',
+                'critic_before_actor','max_grad_norm','value_normalization','value_clipping','huber_delta'):
+        if key in metadata:payload['training_settings'][key]=metadata[key]
+    if metadata.get('rollout_physics_steps'):
+        payload['training_settings'].update(
+            update='physical-step GAE PPO; decision-only actor; all-valid-team-state V critic',
+            actor_advantage='GAE_with_state_value',value_target='GAE_lambda_return',
+            gamma=config.discount_gamma,gae_lambda=config.gae_lambda,
+            discount='physical-step gamma and GAE lambda; terminal cuts the bootstrap',
+            critic_samples='all_valid_team_states')
     torch.save(payload,Path(path))
 
 
@@ -312,15 +326,16 @@ def _write_csv(path, rows):
 
 
 def update_model(model, target, optimizer, batch, action, old_logp, probs, returns,
-                 epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q', target_kl=None):
+                 epochs, critic_epochs, width, entropy_coef, clip, coma_advantage='q', target_kl=None,
+                 num_minibatches=None):
     if isinstance(optimizer, tuple):
         return update_action_embedding_model(model, target, optimizer, batch, action, old_logp,
-            probs, returns, epochs, critic_epochs, width, entropy_coef, clip, coma_advantage, target_kl)
+            probs, returns, epochs, critic_epochs, width, entropy_coef, clip, coma_advantage, target_kl,num_minibatches)
     q_losses=[]
     size=len(action)
     device=action.device
     for _ in range(critic_epochs):
-        for ix in torch.randperm(size, device=device).split(width):
+        for ix in split_minibatches(torch.randperm(size, device=device),width,num_minibatches):
             loss=nn.functional.huber_loss(model.joint_q(subset(batch,ix),action[ix],detach_encoder=True),returns[ix],delta=10.)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -337,7 +352,7 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
             advantage=(advantage-chosen.mean())/(chosen.std(unbiased=False)+1e-5)
     actor_losses=[]
     for _ in range(epochs):
-        for ix in torch.randperm(size, device=device).split(width):
+        for ix in split_minibatches(torch.randperm(size, device=device),width,num_minibatches):
             obs=subset(batch,ix)
             decision=obs['decision']
             if not decision.any():
@@ -360,7 +375,7 @@ def update_model(model, target, optimizer, batch, action, old_logp, probs, retur
 
 def update_action_embedding_model(model, target, optimizers, batch, action, old_logp, probs,
                                   returns, epochs, critic_epochs, width, entropy_coef, clip,
-                                  coma_advantage='q', target_kl=None):
+                                  coma_advantage='q', target_kl=None,num_minibatches=None):
     actor_optimizer, critic_optimizer = optimizers
     actor_parameters = list(model.actor_body.parameters())+list(model.actor_head.parameters())
     critic_parameters = list(model.q_body.parameters())+list(model.q_head.parameters())
@@ -368,11 +383,11 @@ def update_action_embedding_model(model, target, optimizers, batch, action, old_
     q_losses, actor_losses, entropies = [], [], []
     kls, actor_stopped, stop_kl = [], False, 0.
     for _ in range(critic_epochs):
-        for ix in torch.randperm(size, device=device).split(width):
+        for ix in split_minibatches(torch.randperm(size, device=device),width,num_minibatches):
             loss = nn.functional.huber_loss(model.joint_q(subset(batch, ix), action[ix]), returns[ix], delta=10.)
             critic_optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_(critic_parameters, 5.)
+            nn.utils.clip_grad_norm_(critic_parameters, 10.)
             critic_optimizer.step()
             target.soft_update(model)
             q_losses.append(float(loss.detach()))
@@ -383,32 +398,46 @@ def update_action_embedding_model(model, target, optimizers, batch, action, old_
         chosen = advantage[batch['decision']]
         if len(chosen):
             advantage = (advantage-chosen.mean())/(chosen.std(unbiased=False)+1e-5)
+    # One actor sample is one deciding drone, retaining its complete team state
+    # and joint action for the already-computed counterfactual advantage.
+    team_rows, agents = batch['decision'].nonzero(as_tuple=True)
     for _ in range(epochs):
         if actor_stopped:
             break
-        for ix in torch.randperm(size, device=device).split(width):
-            obs = subset(batch, ix)
-            deciding = obs['decision']
-            if not deciding.any():
+        order=torch.randperm(len(team_rows),device=device)
+        for ix in split_minibatches(order,width,num_minibatches):
+            if not len(ix):
                 continue
-            distribution = model.distribution(obs)
-            log_ratio = distribution.log_prob(action[ix])-old_logp[ix]
-            ratio = log_ratio.exp()
-            approx_kl = float((ratio-1-log_ratio)[deciding].mean().detach())
+            actor_optimizer.zero_grad(set_to_none=True)
+            actor_loss, actor_entropy, approx_kl = 0., 0., 0.
+            # Bound activation memory while accumulating the exact mean over
+            # this drone-level minibatch; take only one optimizer step below.
+            for chunk in ix.split(32):
+                teams, drone = team_rows[chunk], agents[chunk]
+                unique, inverse = teams.unique(return_inverse=True)
+                distribution = model.distribution(subset(batch, unique))
+                logp = distribution.log_prob(action[unique])[inverse, drone]
+                log_ratio = logp-old_logp[teams, drone]
+                ratio = log_ratio.exp()
+                weight = len(chunk)/len(ix)
+                approx_kl += float((ratio-1-log_ratio).mean().detach())*weight
+                surrogate = torch.minimum(ratio*advantage[teams, drone],
+                    ratio.clamp(1-clip, 1+clip)*advantage[teams, drone])
+                entropy = distribution.entropy()[inverse, drone].mean()
+                loss = -surrogate.mean()-entropy_coef*entropy
+                (loss*weight).backward()
+                actor_loss += float(loss.detach())*weight
+                actor_entropy += float(entropy.detach())*weight
             if target_kl is not None and (not np.isfinite(approx_kl) or approx_kl > target_kl):
+                actor_optimizer.zero_grad(set_to_none=True)
                 actor_stopped, stop_kl = True, approx_kl
                 break
             kls.append(approx_kl)
-            surrogate = torch.minimum(ratio*advantage[ix], ratio.clamp(1-clip, 1+clip)*advantage[ix])
-            entropy = distribution.entropy()[deciding].mean()
-            loss = -surrogate[deciding].mean()-entropy_coef*entropy
-            actor_optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(actor_parameters, 5.)
+            nn.utils.clip_grad_norm_(actor_parameters, 10.)
             actor_optimizer.step()
             target.soft_update(model)
-            actor_losses.append(float(loss.detach()))
-            entropies.append(float(entropy.detach()))
+            actor_losses.append(actor_loss)
+            entropies.append(actor_entropy)
     return dict(q_loss=float(np.mean(q_losses)) if q_losses else 0.,
         actor_loss=float(np.mean(actor_losses)) if actor_losses else 0.,
         entropy=float(np.mean(entropies)) if entropies else 0.,
@@ -429,11 +458,13 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                  entropy_coef=.01, policy_clip=.2, eval_interval=100000,
                  eval_episodes=30, eval_seed=10000, checkpoint_interval=100000,
                  coma_advantage='q', eval_revisit_guard=False, device='cpu',
-                 critic_action_embedding=False, eval_workers=1, target_kl=None, _env_pool=None):
+                 critic_action_embedding=False, eval_workers=1, target_kl=None,num_minibatches=None,_env_pool=None):
     if min(total_steps,n_envs,rollout_steps,epochs,critic_epochs,minibatch_size,checkpoint_interval,eval_episodes,eval_workers)<=0:
         raise ValueError('Training and evaluation sizes must be positive')
     if eval_interval<0 or learning_rate<=0 or entropy_coef<0 or not 0<policy_clip<1:
         raise ValueError('Invalid optimization or evaluation settings')
+    if num_minibatches is not None and num_minibatches<=0:
+        raise ValueError('num_minibatches must be positive')
     if coma_advantage not in ('q','sampled_return'):
         raise ValueError('Invalid COMA advantage')
     if target_kl is not None and (not critic_action_embedding or not np.isfinite(target_kl) or target_kl <= 0):
@@ -469,13 +500,23 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
                   learning_rate=learning_rate,entropy_coef=entropy_coef,policy_clip=policy_clip,
                   coma_advantage=coma_advantage,eval_seed=eval_seed,eval_episodes=eval_episodes,
                   checkpoint_kind='weights/target/optimizer; not an exact environment/RNG resume')
-    metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers, target_kl=target_kl)
+    metadata.update(critic_action_embedding=critic_action_embedding, eval_workers=eval_workers, target_kl=target_kl,
+        num_minibatches=num_minibatches)
+    if critic_action_embedding:
+        metadata['actor_minibatch_unit']='individual_drone_decision'
+        metadata.update(critic_before_actor=True,max_grad_norm=10.,
+            value_normalization=False,value_clipping=None,huber_delta=10.)
+    if num_minibatches is not None:metadata['minibatch_size']=None
     metadata.update(env_workers=_env_pool.workers,
         environment_execution='persistent_process_workers' if _env_pool.workers > 1 else 'serial')
 
-    eval_resolvers = ((GUARDED_EXPLORATION_RESOLVER,) if eval_revisit_guard
-                      else ('none', 'score', 'distance'))
+    eval_resolvers = ((GUARDED_EXPLORATION_RESOLVER,) if eval_revisit_guard else
+                     ('none', 'score') if config.belief_exploration_only else
+                     ('none', 'score', 'distance'))
+    best_policy = ('score' if config.belief_exploration_only and 'score' in eval_resolvers
+                   else eval_resolvers[0])
     metadata['evaluation_policies'] = list(eval_resolvers)
+    metadata['best_policy'] = best_policy
 
     def evaluate_at_current():
         nonlocal best
@@ -490,7 +531,7 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
             summary,_=results[resolver]
             evaluation_rows.append(dict(agent_transitions=completed,policy=resolver,**summary))
             print(f'Eval {completed} [{resolver}]: {summary}',flush=True)
-            if resolver==eval_resolvers[0]:
+            if resolver==best_policy:
                 key=(summary['team_return'],summary['mission_success'])
                 if key>best:
                     best=key
@@ -545,7 +586,8 @@ def _train_belief(config, total_steps, out, seed=7, n_envs=8, rollout_steps=64,
         batch={k:torch.cat([o[k] for o in stored]) for k in stored[0]}
         diagnostics=update_model(model,target,optimizer,batch,torch.cat(actions),torch.cat(logps),
                                  torch.cat(probabilities),torch.as_tensor(returns.flatten(), device=device),
-                                 epochs,critic_epochs,minibatch_size,entropy_coef,policy_clip,coma_advantage,target_kl)
+                                 epochs,critic_epochs,minibatch_size,entropy_coef,policy_clip,coma_advantage,target_kl,
+                                 num_minibatches)
         metadata['agent_transitions']=completed
         update_rows.append(dict(agent_transitions=completed,**diagnostics))
         print(f'Update {completed}/{total_steps}: {diagnostics}',flush=True)
@@ -588,6 +630,8 @@ def command_train(args, config):
             eval_interval=args.eval_interval, eval_episodes=args.eval_episodes, eval_seed=args.eval_seed,
             device=args.device, eval_workers=args.eval_workers, eval_screen_episodes=args.eval_screen_episodes,
             env_workers=args.env_workers,
+            rollout_physics_steps=args.rollout_steps if getattr(args,'exploration_physics_rollout',False) else None,
+            target_kl=getattr(args,'target_kl',None),num_minibatches=getattr(args,'num_minibatches',None),
             eval_revisit_guard=getattr(args, 'eval_revisit_guard', False),
             checkpoint_interval=getattr(args, 'exploration_checkpoint_interval', 500000))
     return train_belief(config,args.steps,args.out,seed=args.seed,n_envs=args.n_envs,
@@ -601,14 +645,14 @@ def command_train(args, config):
             device=getattr(args, 'device', 'auto'),
             critic_action_embedding=args.target_coma_critic == 'action_embedding',
             eval_workers=args.eval_workers, env_workers=args.env_workers,
-            target_kl=getattr(args, 'target_kl', None))
+            target_kl=getattr(args, 'target_kl', None),num_minibatches=getattr(args,'num_minibatches',None))
 
 
 def command_evaluate(args, config):
     torch.set_num_threads(1)
     model,config,_=load_belief_checkpoint(args.model,config) if args.model else (None,config,None)
     summaries,all_rows,runs={},[],{}
-    policies = (('none','score_time_limit') if config.belief_exploration_only and model is not None else
+    policies = (('none','score') if config.belief_exploration_only and model is not None else
                 ('random','nearest','type_priority') + (('none','score','distance') if model else ()))
     if getattr(args, 'belief_lookahead', False):
         if not config.belief_exploration_only or config.belief_representation != 'gaussian_uniform':

@@ -151,6 +151,7 @@ def train(args):
         model,episodes,evaluations,actual=train_target_allocation(
             c,args.steps,args.seed,args.rollout_steps,epochs=args.epochs,progress=True,
             learning_rate=args.learning_rate, minibatch_size=args.minibatch_size,
+            num_minibatches=getattr(args, 'num_minibatches', None),
             actor_learning_rate=args.actor_learning_rate,
             target_kl=args.target_kl,
             entropy_coef=args.entropy_coef, policy_clip=args.policy_clip,
@@ -283,13 +284,17 @@ def main():
     s.choices['train'].add_argument('--target-kl', type=float, default=None,
         help='Allocation or action-embedding exploration COMA: stop remaining actor updates when minibatch approximate KL exceeds this value (default: disabled)')
     s.choices['train'].add_argument('--minibatch-size', type=int, default=None)
+    s.choices['train'].add_argument('--num-minibatches', type=int, default=None,
+        help='Split each actor/critic epoch into this many minibatches; takes precedence over minibatch sizes')
     s.choices['train'].add_argument('--entropy-coef', type=float, default=.01)
     s.choices['train'].add_argument('--gamma', type=float, default=None)
     s.choices['train'].add_argument('--gae-lambda', type=float, default=None)
     s.choices['train'].add_argument('--coma-advantage', choices=('q', 'sampled_return'), default='q',
         help='COMA actor signal: estimated Q or observed return minus counterfactual baseline')
     s.choices['train'].add_argument('--exploration-ppo', action='store_true',
-        help='Exploration only: complete polygon-decision rollouts and PPO with Monte Carlo return minus V; --rollout-steps counts decision samples')
+        help='Exploration only: physical-step GAE, decision-only actor and all-state V critic; defaults to a config-horizon rollout')
+    s.choices['train'].add_argument('--exploration-physics-rollout', action='store_true',
+        help='Exploration PPO: use --rollout-steps as physical steps per environment instead of the config horizon')
     s.choices['train'].add_argument('--exploration-every-step', action='store_true',
         help='Exploration PPO: choose a region and collect a training sample every physics step')
     s.choices['train'].add_argument('--exploration-transit-reselect-seconds', type=float, default=None,
@@ -376,6 +381,9 @@ def main():
                 p.error(f'--{key.replace("_", "-")} must be in (0, 1]')
         if a.learning_rate <= 0: p.error('--learning-rate must be positive')
         if a.minibatch_size is not None and a.minibatch_size <= 0: p.error('--minibatch-size must be positive')
+        if a.num_minibatches is not None and a.num_minibatches <= 0: p.error('--num-minibatches must be positive')
+        if a.exploration_physics_rollout and not a.exploration_ppo:
+            p.error('--exploration-physics-rollout requires --exploration-ppo')
         if a.checkpoint_interval <= 0: p.error('--checkpoint-interval must be positive')
         if a.entropy_coef < 0: p.error('--entropy-coef must be nonnegative')
         if not 0 < a.policy_clip < 1: p.error('--policy-clip must be in (0, 1)')

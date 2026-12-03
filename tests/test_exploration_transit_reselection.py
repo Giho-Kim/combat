@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
 from pointmass_rl.env import Config, final_mission_action
 from pointmass_rl.exploration import PolygonExplorationWorld
@@ -23,6 +24,77 @@ class TransitReselectionTests(unittest.TestCase):
     def step(self, action, **kwargs):
         with patch.object(self.world, '_sense'), patch.object(self.world, '_waypoints', return_value=self.route):
             return self.world.step(final_mission_action(np.full(self.world.n, action)), **kwargs)
+
+    def test_default_reselects_each_approach_step_and_keeps_unchanged_path(self):
+        default = Config.load('configs/belief_exploration.json')
+        self.assertEqual(default.exploration_transit_reselect_seconds, default.dt)
+        self.world.c = replace(self.config, exploration_transit_reselect_seconds=default.dt)
+        self.step(0)
+        nav = self.world.navigation[0]
+        path = nav['path']
+        for _ in range(3):
+            self.assertTrue(self.world.action_mask()[1].all())
+            self.step(0)
+            self.assertIs(self.world.navigation[0], nav)
+            self.assertIs(nav['path'], path)
+        self.step(1)
+        self.assertEqual(self.world.navigation[0]['component'], 1)
+        self.assertIsNot(self.world.navigation[0], nav)
+
+    def test_ppo_and_coma_train_unchanged_approach_choices_but_not_sweeps(self):
+        from copy import deepcopy
+        from pointmass_rl.belief_policy import stack_observations
+        from pointmass_rl.belief_training import make_model, update_action_embedding_model
+        from pointmass_rl.exploration import ExplorationPPOActorCritic
+        from pointmass_rl.exploration_ppo import collect_physics_decisions
+
+        torch.set_num_threads(1)
+        self.world.c = replace(self.config, exploration_transit_reselect_seconds=1.)
+        model = ExplorationPPOActorCritic(hidden=16)
+        state = {'observations': [self.world.observation()]}
+
+        def same_choice(batch):
+            probabilities = torch.zeros_like(batch['mask'], dtype=torch.float32)
+            probabilities[..., 0] = 1.
+            return torch.distributions.Categorical(probs=probabilities)
+
+        with patch.object(self.world, '_sense'), \
+                patch.object(self.world, '_waypoints', return_value=self.route), \
+                patch.object(model, 'distribution', side_effect=same_choice):
+            samples, _, _ = collect_physics_decisions(model, [self.world],
+                np.random.default_rng(7), 3, state)
+            self.assertEqual(len(samples), 3*self.world.n)
+            self.assertTrue(all((sample['action'] == 0).all() for sample in samples))
+            observations = [sample['obs'] for sample in state['critic_samples']]
+            # Reaching the first sweep waypoint ends approach and locks the choice.
+            for nav in self.world.navigation:
+                nav['index'] = 1
+                nav['path'] = None
+            state['observations'] = [self.world.observation()]
+            locked, _, _ = collect_physics_decisions(model, [self.world],
+                np.random.default_rng(8), 2, state)
+            self.assertEqual(locked, [])
+            observations.extend(sample['obs'] for sample in state['critic_samples'])
+
+        # COMA receives the same decision flags, including unchanged destinations.
+        batch = stack_observations(observations)
+        coma = make_model(self.world.c, hidden=16, critic_action_embedding=True)
+        target = deepcopy(coma).requires_grad_(False)
+        optimizers = (torch.optim.Adam(list(coma.actor_body.parameters())+
+                                       list(coma.actor_head.parameters()), lr=.0005),
+                      torch.optim.Adam(list(coma.q_body.parameters())+
+                                       list(coma.q_head.parameters()), lr=.0005))
+        action = torch.zeros((5, self.world.n), dtype=torch.long)
+        distribution = coma.distribution(batch)
+        with patch.object(coma, 'distribution', wraps=coma.distribution) as actor:
+            result = update_action_embedding_model(coma, target, optimizers, batch, action,
+                distribution.log_prob(action).detach(), distribution.probs.detach(),
+                torch.arange(5, dtype=torch.float32), 1, 1, 32, .001, .2,
+                target_kl=5., num_minibatches=2)
+        self.assertEqual(result['decision_samples'], len(samples))
+        self.assertEqual(result['actor_optimizer_steps'], 2)
+        for call in actor.call_args_list:
+            self.assertTrue(call.args[0]['decision'].all())
 
     def test_fast_evaluation_refreshes_observation_at_reselection(self):
         for step in range(10):

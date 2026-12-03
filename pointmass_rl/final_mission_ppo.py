@@ -6,6 +6,7 @@ The actor masks completed targets and targets whose final_mission slots are full
 from pathlib import Path
 from copy import deepcopy
 from dataclasses import replace
+from .minibatches import split_minibatches
 import csv
 import numpy as np
 from tqdm.auto import tqdm
@@ -244,6 +245,9 @@ class DecisionSchedule:
             self.reset()
         mask = available.copy()
         decision = np.zeros(world.n, dtype=bool)
+        if not np.any(world.target_exists & ~world.target_completed & (world.target_work_units > 0)):
+            # Numerical fallback slot zero is not an actual policy decision.
+            return mask, decision
         locks = world.locked_targets()
         for agent in range(world.n):
             if not world.agent_active[agent]:
@@ -381,7 +385,9 @@ def scheduled_action(model, world, schedule, deterministic=True, resolver=False)
     return (final_mission_action(action['target'][0]), {'allocation_traces': traces})
 
 def save_checkpoint(path, model, metadata):
-    torch.save({'state_dict': model.state_dict(), 'obs_dim': model.obs_dim, 'n_targets': model.n_targets, 'n_agents': model.n_agents, 'architecture': model.architecture, 'hidden': model.hidden, 'training_settings': getattr(model, 'training_settings', {}), 'metadata': metadata}, Path(path))
+    settings = dict(getattr(model, 'training_settings', {}))
+    settings['actor_candidate_self_attention'] = getattr(model.actor_body, 'candidate_context', None) is not None
+    torch.save({'state_dict': model.state_dict(), 'obs_dim': model.obs_dim, 'n_targets': model.n_targets, 'n_agents': model.n_agents, 'architecture': model.architecture, 'hidden': model.hidden, 'training_settings': settings, 'metadata': metadata}, Path(path))
 
 def checkpoint_payload(path):
     from torch.torch_version import TorchVersion
@@ -522,6 +528,8 @@ def _scale_actor_advantage(advantage, decision):
     return (advantage - chosen.mean()) / (chosen.std(unbiased=False) + 1e-05)
 
 def _value_loss(model, values, old_values, returns, active):
+    if not getattr(model, 'training_settings', {}).get('value_normalization', False):
+        return nn.functional.huber_loss(values[active], returns[active], delta=10.)
     model.value_normalizer.update(returns)
     normalized = model.value_normalizer.normalize(returns)
     clipped = old_values + (values - old_values).clamp(-0.2, 0.2)
@@ -559,8 +567,7 @@ def _coma_update(model, optimizers, batch, probabilities, epochs, minibatch_size
     width = settings.get('critic_minibatch_size') or minibatch_size or size
     for _ in range(settings.get('critic_epochs') or epochs):
         order = torch.randperm(size, device=batch['state'].device)
-        for start in range(0, size, width):
-            indices = order[start:start + width]
+        for indices in split_minibatches(order, width, settings.get('num_minibatches')):
             indices = indices[batch['critic_active'][indices]]
             if not len(indices):
                 continue
@@ -571,7 +578,7 @@ def _coma_update(model, optimizers, batch, probabilities, epochs, minibatch_size
                 loss = torch.nn.functional.huber_loss(prediction, batch['returns'][indices], delta=10.0)
             optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(_critic_parameters(model), 5.0)
+            nn.utils.clip_grad_norm_(_critic_parameters(model), settings.get('max_grad_norm', 10.0))
             optimizer.step()
             model.update_target(tau=settings.get('target_q_polyak_tau', 0.01))
             losses.append(loss.item())
@@ -613,12 +620,28 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
         actor_indices = torch.arange(batch_size, device=batch['obs'].device)
     records = []
     actor_stopped, stop_kl, actor_updates = False, 0.0, 0
-    for _ in range(epochs):
+    critic_epochs = settings.get('critic_epochs') or epochs
+    # COMA fits Q in _coma_update; PPO fits V here before any actor update.
+    for _ in range(0 if isinstance(model, _TargetQBase) else critic_epochs):
+        critic_batch_size = len(batch['state'])
+        critic_minibatch_size = settings.get('critic_minibatch_size') or minibatch_size or critic_batch_size
+        critic_order = torch.randperm(critic_batch_size, device=batch['state'].device)
+        for indices in split_minibatches(critic_order, critic_minibatch_size, settings.get('num_minibatches')):
+            sample = {key: batch[key][indices] for key in ('state', 'old_values', 'returns', 'critic_active', 'joint_action')}
+            if not sample['critic_active'].any():
+                continue
+            values = model.values(sample['state'])
+            value_loss = _value_loss(model, values, sample['old_values'], sample['returns'], sample['critic_active'])
+            critic_optimizer.zero_grad()
+            value_loss.backward()
+            critic_grad = nn.utils.clip_grad_norm_(_critic_parameters(model), settings.get('max_grad_norm', 10.0))
+            critic_optimizer.step()
+            records.append(dict(value_loss=value_loss.item(), critic_grad_norm=float(critic_grad)))
+    for epoch in range(epochs):
         order = actor_indices[torch.randperm(len(actor_indices), device=actor_indices.device)]
-        for start in range(0, len(order), actor_minibatch_size):
+        for indices in split_minibatches(order, actor_minibatch_size, settings.get('num_minibatches')):
             if actor_stopped:
                 break
-            indices = order[start:start + actor_minibatch_size]
             sample = {key: batch[key][indices] for key in ('obs', 'target', 'logp', 'action_mask', 'decision', 'active')}
             decision = sample['decision']
             if not sample['active'].any():
@@ -637,31 +660,12 @@ def _ppo_update(model, optimizers, batch, epochs, minibatch_size=None):
                 actor_entropy = entropy[decision].mean()
                 actor_optimizer.zero_grad()
                 (actor_loss - entropy_coef * actor_entropy).backward()
-                actor_grad = nn.utils.clip_grad_norm_(list(model.actor_body.parameters()) + list(model.target_head.parameters()), 5.0)
+                actor_grad = nn.utils.clip_grad_norm_(list(model.actor_body.parameters()) + list(model.target_head.parameters()), settings.get('max_grad_norm', 10.0))
                 actor_optimizer.step()
                 actor_updates += 1
                 metrics.update(policy_loss=actor_loss.item(), entropy=actor_entropy.item(), approx_kl=approx_kl, clip_fraction=((ratio - 1).abs() > policy_clip)[decision].float().mean().item(), actor_grad_norm=float(actor_grad))
             if decision.any():
                 records.append(metrics)
-        critic_batch_size = len(batch['state'])
-        if isinstance(model, _TargetQBase):
-            continue
-        critic_minibatch_size = minibatch_size or critic_batch_size
-        critic_order = torch.randperm(critic_batch_size, device=batch['state'].device)
-        for start in range(0, critic_batch_size, critic_minibatch_size):
-            indices = critic_order[start:start + critic_minibatch_size]
-            sample = {key: batch[key][indices] for key in ('state', 'old_values', 'returns', 'critic_active', 'joint_action')}
-            if not sample['critic_active'].any():
-                continue
-            values = model.values(sample['state'])
-            value_loss = _value_loss(model, values, sample['old_values'], sample['returns'], sample['critic_active'])
-            critic_loss = value_loss
-            critic_optimizer.zero_grad()
-            critic_loss.backward()
-            critic_grad = nn.utils.clip_grad_norm_(_critic_parameters(model), 5.0)
-            critic_optimizer.step()
-            record = dict(value_loss=value_loss.item(), critic_grad_norm=float(critic_grad))
-            records.append(record)
     keys = ('policy_loss', 'entropy', 'approx_kl', 'clip_fraction', 'actor_grad_norm', 'value_loss', 'q_loss', 'critic_grad_norm')
     result = {key: float(np.mean([row[key] for row in records if key in row])) if any((key in row for row in records)) else 0.0 for key in keys}
     if target_kl is not None:
@@ -778,10 +782,12 @@ def train_target_allocation(*args, env_workers=1, eval_workers=1, **kwargs):
         return _train_target_allocation(*args, _parallel=parallel, **kwargs)
 
 
-def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, actor_learning_rate=None, target_kl=None, _parallel=None):
+def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_steps=200, epochs=10, minibatch_size=None, learning_rate=0.0005, progress=False, eval_interval=10000, eval_episodes=3, eval_seed=10000, best_path=None, latest_path=None, checkpoint_dir=None, checkpoint_interval=100000, n_envs=32, diagnostics_path=None, algorithm='target_coma', entropy_coef=0.01, policy_clip=0.2, policy_temperature=1.0, actor_samples='all', guided_training=False, coma_advantage='q', critic_epochs=None, critic_minibatch_size=None, best_metric='case1', lookahead_credit=0.0, deadline_mask=False, eval_deadline_mask=False, initial_checkpoint=None, actor_target_distances=False, training_b12_probability=0.0, actor_decision_minibatches=False, target_coma_critic='graph', target_coma_actor='attention', device='auto', start_transitions=0, previous_best_key=None, failure_replay_probability=0.0, failure_pool_size=512, actor_learning_rate=None, target_kl=None, num_minibatches=None, _parallel=None):
     from .env import World
     from .final_mission_lookahead import counterfactual_credit
     device = resolve_device(device)
+    if num_minibatches is not None and num_minibatches <= 0:
+        raise ValueError('num_minibatches must be positive')
     torch.manual_seed(seed)
     np.random.seed(seed)
     torch.set_num_threads(1)
@@ -875,8 +881,10 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
     if progress:
         print(f'Training device: {device}', flush=True)
     critic_body = model.q_body if isinstance(model, _TargetQBase) else model.critic_body
-    model.training_settings = dict(device=str(device), n_envs=n_envs, rollout_steps=rollout_steps, epochs=epochs, minibatch_size=minibatch_size, learning_rate=learning_rate, critic_learning_rate=learning_rate, adam_epsilon=1e-05, hidden=64, initial_checkpoint=str(initial_checkpoint) if initial_checkpoint is not None else None, optimizer_reinitialized=initial_checkpoint is not None, actor_target_distances=actor_target_distances, training_b12_probability=training_b12_probability, activation='relu', feature_normalization=True, orthogonal=True, actor_gain=0.01, value_normalization=True, huber_delta=10.0, value_clipping=0.2, policy_clipping=policy_clip, entropy_coef=entropy_coef, policy_temperature=policy_temperature, target_type_encoding='one_hot', actor_sample_mode=actor_samples, actor_minibatches='decision_rows_only' if actor_decision_minibatches else 'all_rollout_rows', guided_training=guided_training, lookahead_credit=lookahead_credit, deadline_mask=deadline_mask, lookahead_credit_description='auxiliary_counterfactual_assignment_completion_score_forecast' if lookahead_credit else None, progress_shaping_scale=1.0 if guided_training else 0.0, switch_cost=0.02 if guided_training else 0.0, training_reward='target_value_type3_1_type2_2_type1_5', success_bonus=0.0, completion_score_reward_rate=PROGRESS_REWARD_RATE, value_loss_coef=1.0, max_grad_norm=5.0, recurrent=False, gamma=config.discount_gamma, gae_lambda=config.gae_lambda, finite_horizon_terminal=True, rollout_execution='synchronous_batched', decision_interval=config.decision_interval, commit_target=config.commit_target, training_distribution='B12_mixture_with_uniform_B_distance_25_58' if training_b12_probability else 'uniform_B_5_8_9_11_12_distance_25_58' if evaluation_task_for_episode(config, 0) is not None else 'uniform_agent_target_counts_random_majority_F1_iid_types' if config.randomize_counts and config.randomize_target_composition else 'random', selection_allocation='direct_joint_action_no_rejection_or_reselection')
+    model.training_settings = dict(device=str(device), n_envs=n_envs, rollout_steps=rollout_steps, epochs=epochs, minibatch_size=minibatch_size, learning_rate=learning_rate, critic_learning_rate=learning_rate, adam_epsilon=1e-05, hidden=64, initial_checkpoint=str(initial_checkpoint) if initial_checkpoint is not None else None, optimizer_reinitialized=initial_checkpoint is not None, actor_target_distances=actor_target_distances, training_b12_probability=training_b12_probability, activation='relu', feature_normalization=True, orthogonal=True, actor_gain=0.01, value_normalization=False, huber_delta=10.0, value_clipping=None, policy_clipping=policy_clip, entropy_coef=entropy_coef, policy_temperature=policy_temperature, target_type_encoding='one_hot', actor_sample_mode=actor_samples, actor_minibatches='decision_rows_only' if actor_decision_minibatches else 'all_rollout_rows', guided_training=guided_training, lookahead_credit=lookahead_credit, deadline_mask=deadline_mask, lookahead_credit_description='auxiliary_counterfactual_assignment_completion_score_forecast' if lookahead_credit else None, progress_shaping_scale=1.0 if guided_training else 0.0, switch_cost=0.02 if guided_training else 0.0, training_reward='target_value_type3_1_type2_2_type1_5', success_bonus=0.0, completion_score_reward_rate=PROGRESS_REWARD_RATE, value_loss_coef=1.0, max_grad_norm=10.0, recurrent=False, gamma=config.discount_gamma, gae_lambda=config.gae_lambda, finite_horizon_terminal=True, rollout_execution='synchronous_batched', decision_interval=config.decision_interval, commit_target=config.commit_target, training_distribution='B12_mixture_with_uniform_B_distance_25_58' if training_b12_probability else 'uniform_B_5_8_9_11_12_distance_25_58' if evaluation_task_for_episode(config, 0) is not None else 'uniform_agent_target_counts_random_majority_F1_iid_types' if config.randomize_counts and config.randomize_target_composition else 'random', selection_allocation='direct_joint_action_no_rejection_or_reselection')
     model.training_settings.update(failure_replay_probability=failure_replay_probability,failure_pool_size=failure_pool_size,curriculum='oracle_gap_prioritized_initial_layouts' if curriculum else None)
+    model.training_settings.update(critic_before_actor=True,shared_optimizer=False,
+        critic_loss='raw_return_huber',huber_delta=10.)
     model.training_settings['evaluation_allocation'] = 'actor_score_priority_rejection_reselection'
     model.training_settings.update(env_workers=_parallel.env_workers, eval_workers=_parallel.eval_workers,
         rollout_execution='process_parallel_physics_central_batched_inference' if _parallel.env_workers > 1 else 'synchronous_batched')
@@ -898,6 +906,9 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
             ('absolute_target_xy_drone_xy' if critic_body.absolute_positions else 'relative_xy')))
     model.training_settings['actor_architecture'] = 'shared_target_scorer_with_teammates'
     model.training_settings.update(actor_architecture='own_target_query_peer_cross_attention', actor_slot_independent_weights=True, actor_attention='unnormalized_sigmoid_positive_messages', actor_activation='silu', actor_feature_normalization=False, actor_body_initialization='pytorch_default', actor_heads=4, actor_layers=2, actor_relation_inputs='previous_probabilities_and_choices_only')
+    model.training_settings['actor_candidate_self_attention'] = model.actor_body.candidate_context is not None
+    model.training_settings.update(num_minibatches=num_minibatches, critic_epochs=critic_epochs or epochs,
+        critic_minibatch_size=critic_minibatch_size)
     model.training_settings['actor_intent_active_only'] = True
     if getattr(model, 'actor_previous_actions', False):
         model.training_settings['actor_previous_actual_choice'] = 'target_major_one_hot'
@@ -1087,9 +1098,12 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
             team_advantage = np.zeros_like(team_returns)
             old_probabilities = np.asarray([traces[0]['probs'] for traces in allocation_records])
         else:
-            with torch.no_grad():
-                raw_values = model.value_normalizer.denormalize(model_tensor(model, values_array)).cpu().numpy()
-                raw_next_values = model.value_normalizer.denormalize(model_tensor(model, next_values_array)).cpu().numpy()
+            if model.training_settings.get('value_normalization', False):
+                with torch.no_grad():
+                    raw_values = model.value_normalizer.denormalize(model_tensor(model, values_array)).cpu().numpy()
+                    raw_next_values = model.value_normalizer.denormalize(model_tensor(model, next_values_array)).cpu().numpy()
+            else:
+                raw_values, raw_next_values = values_array, next_values_array
             (team_advantage, team_returns) = _advantages(np.asarray(rewards, dtype=np.float32), raw_values, raw_next_values, np.asarray(dones, dtype=np.float32), gamma=config.discount_gamma, gae_lambda=config.gae_lambda)
         (actor_advantages, actor_active) = ([], [])
         for (step, traces) in enumerate(allocation_records):

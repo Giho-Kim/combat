@@ -205,12 +205,15 @@ class PolygonExplorationTests(unittest.TestCase):
         world = self.world()
         action = np.arange(world.n)
         world.step(final_mission_action(action))
+        # Approach now allows reselection; only an actual sweep is locked.
+        for nav in world.navigation:
+            nav['index'] = 1
         obs = world.observation()
         self.assertFalse(obs['decision'].any())
         np.testing.assert_array_equal(obs['mask'].sum(-1), 1)
         for i, nav in enumerate(world.navigation):
-            nav.update(index=0, path=None,
-                       waypoints=[(world._world.pos[i].copy(), world._world.heading[i])])
+            waypoint = (world._world.pos[i].copy(), world._world.heading[i])
+            nav.update(index=1, path=None, waypoints=[waypoint, waypoint])
         world.step(final_mission_action(action))
         self.assertTrue(all(nav is None for nav in world.navigation))
         self.assertTrue(world.observation()['decision'].all())
