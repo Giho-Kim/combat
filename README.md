@@ -9,13 +9,73 @@
 
 ## 설치
 
+Conda가 설치된 Linux(Ubuntu 22.04/24.04) 터미널 기준입니다. 아래 `conda create`에서 Python 3.11과 pip를 함께 설치합니다.
+
+### 1. 저장소 준비
+
 ```bash
-conda activate pointmass-rl
-python -m pip install -e .
-python -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+sudo apt-get update
+sudo apt-get install -y git
+git clone https://github.com/Giho-Kim/combat.git
+cd combat
 ```
 
-Target Allocation은 `--device auto`로 CUDA가 있으면 GPU를 사용합니다. 탐색 전용 PPO 실행 스크립트는 기본 `--device cuda`로 모델 학습·추론을 GPU에서 실행합니다. 환경 시뮬레이션과 belief 갱신은 CPU에서 실행하며, 기존 Belief COMA 학습도 CPU를 사용합니다.
+root 계정에서는 `sudo`를 생략합니다. 이미 저장소가 있으면 해당 폴더에서 `git pull`로 갱신합니다.
+
+### 2. Conda 환경과 Python 설치
+
+```bash
+conda create -n pointmass-rl python=3.11 pip -y
+conda activate pointmass-rl
+python -m pip install --upgrade pip
+```
+
+### 3. GPU용 PyTorch와 프로젝트 설치
+
+NVIDIA GPU와 드라이버가 준비된 서버에서 실행합니다. 먼저 `nvidia-smi`로 GPU가 표시되는지 확인합니다.
+
+```bash
+nvidia-smi
+python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -e .
+```
+
+위 명령은 로컬에서 검증한 PyTorch 2.14.1·CUDA 12.6 조합이며, [PyTorch 공식 설치 명령](https://pytorch.org/get-started/previous-versions/)을 따릅니다. 프로젝트의 NumPy·Matplotlib·Gymnasium·tqdm은 `pip install -e .`에서 함께 설치됩니다.
+
+GPU 사용 확인:
+
+```bash
+python - <<'PY'
+import sys
+import torch
+
+print('Python:', sys.version)
+print('실행 파일:', sys.executable)
+print('PyTorch:', torch.__version__)
+print('CUDA 사용 가능:', torch.cuda.is_available())
+assert torch.cuda.is_available(), '현재 Python 환경에서 CUDA를 사용할 수 없습니다.'
+print('GPU:', torch.cuda.get_device_name(0))
+PY
+```
+
+CPU에서만 실행할 경우 GPU용 PyTorch 설치 명령 대신 `python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu`를 사용하고, 학습 명령 앞에 `DEVICE=cpu`를 붙입니다.
+
+### 4. 학습 실행
+
+Conda 환경을 활성화한 상태에서 실행합니다. 네 스크립트 모두 기본적으로 모델 학습·추론은 GPU, 환경 시뮬레이션은 CPU에서 실행합니다.
+
+```bash
+# 탐색 PPO
+bash scripts/train_belief_exploration.sh
+# 탐색 COMA
+bash scripts/train_belief_exploration_coma.sh
+# 배정 PPO
+bash scripts/train_target_allocation_ppo.sh
+# 배정 COMA
+bash scripts/train_target_allocation_coma.sh
+```
+
+새 터미널에서는 `conda activate pointmass-rl`로 환경을 다시 활성화하고 저장소 폴더로 이동합니다. 스크립트는 해당 Conda 환경의 `python`을 사용합니다.
 
 ## Target Allocation
 
