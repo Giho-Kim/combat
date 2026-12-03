@@ -938,13 +938,15 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
     if target_coma_critic == 'value':
         model.training_settings.update(algorithm='ppo', critic='all_context_pair_query_team_V',
             actor_advantage='GAE_with_state_value', critic_action_encoding='none',
-            critic_attention=('actor_rule_all_candidates_and_peer_candidate_relations'
+            critic_attention=('all_drone_candidate_self_attention' if critic_body.pair_context is not None else
+                'actor_rule_all_candidates_and_peer_candidate_relations'
                 if critic_body.candidate_encoder is not None else
                 ('actor_rule_same_candidate_peers' if critic_body.peer_encoder[0].in_features == 7
                  else 'other_drones_all_candidate_relations_only')),
             critic_query_width=14,
             critic_candidate_token_width=9 if critic_body.candidate_encoder is not None else 0,
-            critic_peer_token_width=critic_body.peer_encoder[0].in_features,
+            critic_peer_token_width=(critic_body.peer_encoder[0].in_features
+                                     if critic_body.peer_encoder is not None else 0),
             critic_team_input=('learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat'
                 if critic_body.team_attention_pool else 'masked_gated_sum_of_all_drone_candidate_queries_then_time_concat'),
             critic_pooling='team_query_softmax_attention' if critic_body.team_attention_pool else 'gated_sum',
@@ -956,6 +958,8 @@ def _train_target_allocation(config, total_agent_transitions, seed=7, rollout_st
             critic_team_input='learned_team_query_attention_over_all_drone_candidate_queries_then_time_concat',
             critic_pooling='team_query_softmax_attention', critic_pool_queries=1,
             critic_action_embedding_width=model.hidden, critic_type_self_attention=False)
+    if getattr(critic_body, 'pair_context', None) is not None:
+        model.training_settings.update(critic_body.architecture_settings())
     if target_coma_critic=='temporal':
         model.training_settings.update(critic='target_completion_time_distribution',temporal_horizon=config.horizon,temporal_gamma=config.discount_gamma,q_target='observed_completion_paths_with_censoring',temporal_work_units_cap=2,critic_team_input='sum_expected_target_rewards_before_deadline',critic_loss='completion_path_negative_log_likelihood',huber_delta=None)
     optimizers = _optimizers(model, learning_rate, actor_learning_rate)

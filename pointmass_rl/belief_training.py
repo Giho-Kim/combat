@@ -120,7 +120,8 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
                 critic_action_encoding='none' if value else 'own_and_peer_current_choice_for_each_candidate',
                 critic_team_input='masked_gated_sum_of_all_drone_candidate_pairs_then_time_concat',
                 critic_query_width=24 if value else 25, critic_peer_width=7 if value else 8)
-    if getattr(getattr(model, 'q_body', None), 'global_context', False):
+    if (getattr(getattr(model, 'q_body', None), 'global_context', False)
+            and getattr(model.q_body, 'pair_context', None) is None):
         payload['training_settings'].update(critic='all_context_pair_query_team_V',
             critic_attention=('actor_rule_all_candidates_and_peer_candidate_relations'
                 if model.q_body.candidate_encoder is not None else
@@ -143,6 +144,8 @@ def save_belief_checkpoint(path, model, target, config, metadata, optimizer=None
             update='fit Q first; freeze COMA advantages; PPO actor update with separate optimizer',
             actor_advantage='Q(s,a)-sum_a_i pi_old(a_i|o_i)Q(s,(a_-i,a_i))',
             q_target='sampled_SARSA_TD_lambda_return', discount='physical-step gamma')
+    if getattr(getattr(model, 'q_body', None), 'pair_context', None) is not None:
+        payload['training_settings'].update(model.q_body.architecture_settings())
     payload['training_settings']['actor_candidate_self_attention'] = (
         getattr(getattr(model, 'actor_body', None), 'candidate_context', None) is not None)
     for key in ('num_minibatches','target_kl','rollout_physics_steps','actor_minibatch_unit',

@@ -398,7 +398,7 @@ class ExplorationCOMAActorCritic(ExplorationPPOActorCritic):
 
 
 class ExplorationActionEmbeddingCOMAActorCritic(ExplorationCOMAActorCritic):
-    """Same absolute actor as PPO; mark current choices just before team pooling."""
+    """Same absolute actor as PPO; mark choices before global critic attention."""
     architecture = absolute_architecture = 'polygon_exploration_action_embedding_coma_absolute'
 
     def __init__(self, hidden=64):

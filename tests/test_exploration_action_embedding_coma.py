@@ -36,11 +36,13 @@ class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
         self.assertEqual(self.model.actor_body.peer_encoder[0].in_features, 7)
         body = self.model.q_body
         self.assertEqual(body.query_encoder[0].in_features, 24)
-        self.assertEqual(body.peer_encoder[0].in_features, 7)
+        self.assertIsNone(body.peer_encoder)
+        self.assertFalse(body.pool_time_concat)
+        self.assertEqual(body.team_encoder[0].in_features,16)
         pairs, valid = body.encode_observation(self.obs)
         captures = []
-        hook = body.team_attention.register_forward_pre_hook(
-            lambda module, args: captures.append(args[1].detach().clone()))
+        hook = body.pair_context.register_forward_pre_hook(
+            lambda module, args: captures.append(args[0].detach().clone()))
         try:
             self.model.joint_q(self.obs, self.action)
         finally:
@@ -86,6 +88,11 @@ class ExplorationActionEmbeddingCOMATests(unittest.TestCase):
             self.assertIn('actor_optimizer_state_dict', payload)
             self.assertIn('critic_optimizer_state_dict', payload)
             self.assertFalse(payload['training_settings']['shared_optimizer'])
+            self.assertEqual(payload['training_settings']['critic_attention'],
+                             'all_drone_candidate_self_attention')
+            self.assertEqual(payload['training_settings']['critic_action_encoding'],
+                             'selected_pair_vector_before_self_attention')
+            self.assertFalse(payload['training_settings']['critic_pool_time_concat'])
 
     def test_kl_stop_preserves_actor_and_keeps_critic_training(self):
         target = deepcopy(self.model).requires_grad_(False)

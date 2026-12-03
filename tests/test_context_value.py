@@ -31,6 +31,7 @@ class ContextValueTests(unittest.TestCase):
             self.alive if alive is None else alive, self.valid if valid is None else valid)
 
     def test_other_candidate_does_not_change_the_same_pair_query_update(self):
+        self.body = ContextValueBody(hidden=16, pair_self_attention=False)
         captures = []
         handle = self.body.layers[0].register_forward_hook(
             lambda module, args, output: captures.append((args[0].detach().clone(), output.detach().clone())))
@@ -47,6 +48,7 @@ class ContextValueTests(unittest.TestCase):
         torch.testing.assert_close(first_update[:, 0], second_update[:, 0])
 
     def test_same_candidate_peer_intent_changes_query_update(self):
+        self.body = ContextValueBody(hidden=16, pair_self_attention=False)
         captures = []
         handle = self.body.layers[0].register_forward_hook(
             lambda module, args, output: captures.append(output.detach().clone()))
@@ -62,6 +64,7 @@ class ContextValueTests(unittest.TestCase):
             handle.remove()
 
     def test_pair_updates_match_actor_before_direct_team_pooling(self):
+        self.body = ContextValueBody(hidden=16, pair_self_attention=False)
         from pointmass_rl.attention_actor import AttentionActorBody
         actor = AttentionActorBody(hidden=16, query_width=14, peer_width=7, time_embedding=False)
         actor.load_state_dict({k: v for k, v in self.body.state_dict().items()
@@ -78,6 +81,7 @@ class ContextValueTests(unittest.TestCase):
         torch.testing.assert_close(self.value(), expected)
 
     def test_query_does_not_read_own_other_candidate_intentions(self):
+        self.body = ContextValueBody(hidden=16, pair_self_attention=False)
         captures = []
         handle = self.body.layers[0].register_forward_hook(
             lambda module, args, output: captures.append(output.detach().clone()))
@@ -105,6 +109,7 @@ class ContextValueTests(unittest.TestCase):
         from pointmass_rl.context_value import mlp
         for candidate_tokens in (False, True):
             with self.subTest(candidate_tokens=candidate_tokens):
+                self.body = ContextValueBody(hidden=16, pair_self_attention=False)
                 self.body.peer_encoder = mlp(14, 16)
                 self.body.candidate_encoder = mlp(9, 16) if candidate_tokens else None
                 expected = self.value()
@@ -113,6 +118,35 @@ class ContextValueTests(unittest.TestCase):
                 actual = restored.context_features(self.physical, self.candidates, self.time,
                     self.probability, self.previous, self.alive, self.valid)
                 torch.testing.assert_close(actual, expected)
+                self.assertIsNone(restored.pair_context)
+                self.assertTrue(restored.pool_time_concat)
+
+    def test_global_attention_reads_other_drone_and_other_candidate_tokens(self):
+        pairs, valid = self.body.encode_context_pairs(self.physical,self.candidates,
+            self.time,self.probability,self.previous,self.alive,self.valid)
+        before = self.body.pair_context(pairs,valid)
+        changed = pairs.detach().clone().requires_grad_(True)
+        output = self.body.pair_context(changed,valid)
+        output[:,0].square().sum().backward()
+        # Last token belongs to another drone AND another candidate.
+        self.assertGreater(changed.grad[:,-1].abs().sum().item(),0)
+        altered = pairs.clone()
+        altered[:,-1] += torch.arange(16,dtype=pairs.dtype)
+        self.assertFalse(torch.allclose(before[:,0],self.body.pair_context(altered,valid)[:,0]))
+        self.assertIsNone(self.body.peer_encoder)
+        self.assertEqual(len(self.body.layers),0)
+
+    def test_time_is_encoded_only_in_initial_pairs(self):
+        self.assertEqual(self.body.query_encoder[0].in_features,14)
+        self.assertEqual(self.body.team_encoder[0].in_features,16)
+        self.assertFalse(self.body.pool_time_concat)
+        pairs, valid = self.body.encode_context_pairs(self.physical,self.candidates,
+            self.time,self.probability,self.previous,self.alive,self.valid)
+        torch.testing.assert_close(self.body.team_features_from_pairs(pairs,valid,self.time),
+            self.body.team_features_from_pairs(pairs,valid,self.time+100),rtol=0,atol=0)
+        initial = self.value()
+        self.time = self.time+1
+        self.assertFalse(torch.allclose(initial,self.value()))
 
     def test_both_entity_permutations_preserve_team_value(self):
         dp, tp = torch.tensor([2, 0, 1]), torch.tensor([3, 1, 0, 2])

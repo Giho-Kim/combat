@@ -36,8 +36,8 @@ class ActionEmbeddingCOMATests(unittest.TestCase):
         body = self.model.q_body
         pairs, valid = body.encode_context_pairs(*body.state_inputs(self.state, 3))
         captures = []
-        handle = body.team_attention.register_forward_pre_hook(
-            lambda module, args: captures.append(args[1].detach().clone()))
+        handle = body.pair_context.register_forward_pre_hook(
+            lambda module, args: captures.append(args[0].detach().clone()))
         try:
             body(self.state, self.action)
         finally:
@@ -45,7 +45,7 @@ class ActionEmbeddingCOMATests(unittest.TestCase):
         selected = torch.nn.functional.one_hot(self.action, 3).flatten(1).bool() & valid
         expected = (pairs + selected[..., None]*body.selected_embedding).masked_fill(~valid[..., None], 0)
         torch.testing.assert_close(captures[0], expected)
-        self.assertEqual(body.peer_encoder[0].in_features, 7)
+        self.assertIsNone(body.peer_encoder)
         self.assertIsNone(body.candidate_encoder)
 
     def test_cached_counterfactual_values_equal_explicit_action_enumeration(self):
@@ -63,6 +63,32 @@ class ActionEmbeddingCOMATests(unittest.TestCase):
             baseline = (probability*expected).sum(-1)
             torch.testing.assert_close(advantage,
                 self.model.joint_q(self.state, self.action)[:, None]-baseline)
+
+    def test_legacy_selected_pair_q_checkpoint_keeps_original_predictions(self):
+        self.model.q_body = ContextActionQBody(16,pair_self_attention=False)
+        self.model.target_q_body = deepcopy(self.model.q_body).requires_grad_(False)
+        expected = self.model.joint_q(self.state,self.action).detach()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'legacy_q.pt'
+            save_checkpoint(path,self.model,{})
+            restored = model_from_checkpoint(path,self.config)
+            self.assertIsNone(restored.q_body.pair_context)
+            self.assertTrue(restored.q_body.pool_time_concat)
+            torch.testing.assert_close(restored.joint_q(self.state,self.action),expected,rtol=0,atol=0)
+
+    def test_action_information_reaches_unselected_pairs_before_pooling(self):
+        outputs=[]
+        hook=self.model.q_body.pair_context.register_forward_hook(
+            lambda module,args,output:outputs.append(output.detach().clone()))
+        try:
+            self.model.joint_q(self.state,self.action)
+            changed=self.action.clone()
+            changed[:,0]=(changed[:,0]+1)%3
+            self.model.joint_q(self.state,changed)
+        finally:
+            hook.remove()
+        # Drone 1/candidate 2 is unselected in both joint actions.
+        self.assertFalse(torch.allclose(outputs[0][:,5],outputs[1][:,5]))
 
     def test_dead_drone_action_does_not_affect_q(self):
         state = self.state.clone()
